@@ -1,6 +1,6 @@
 /**
- * LIVE smoke test against the real xAI API. THIS SPENDS MONEY (Grok 4.5 is
- * $2/$6 per 1M tokens; this run is a few hundred tokens, well under $0.01).
+ * LIVE smoke test against the real xAI API. THIS SPENDS MONEY (Grok 4.7 is
+ * $2/$6 per 1M tokens under 200k; this run is a few hundred tokens, well under $0.01).
  *
  * grok-loop-kit itself never runs this for you — you run it, with YOUR funded
  * key, when you want to confirm real end-to-end behavior:
@@ -21,7 +21,7 @@ if (!apiKey) {
 
 const client = new GrokLoopClient(apiKey, {
   compactEvery: 4,
-  model: process.env.GROK_MODEL || 'grok-4.5',
+  model: process.env.GROK_MODEL || 'grok-4.7',
   onCompact: (e) =>
     console.log(`  · compaction #${e.totalCompactions} at turn ${e.atTurn}, dropped ${e.droppedMessageCount} msgs`),
 });

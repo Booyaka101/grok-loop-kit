@@ -273,3 +273,79 @@ test('per-call AbortSignal cancels the request', async () => {
     await assert.rejects(() => client.sendMessage('hi', undefined, { signal: ac.signal }));
   });
 });
+
+test('defaults model to grok-4.7 and allows constructor override', async () => {
+  await withClient({}, async (client, mock) => {
+    assert.equal(client.model, 'grok-4.7');
+    await client.sendMessage('hello');
+    assert.equal(mock.requests.at(-1).body.model, 'grok-4.7');
+  });
+  await withClient({ client: { model: 'grok-4.6' } }, async (client, mock) => {
+    assert.equal(client.model, 'grok-4.6');
+    await client.sendMessage('hello');
+    assert.equal(mock.requests.at(-1).body.model, 'grok-4.6');
+  });
+});
+
+test('reasoning effort serializes on /responses without leaking into /responses/compact', async () => {
+  await withClient(
+    { client: { compactEvery: 2, reasoning: { effort: 'medium' } } },
+    async (client, mock) => {
+      await client.sendMessage('turn 1');
+      const r1Body = mock.requests.find((r) => r.path === '/responses').body;
+      assert.deepEqual(r1Body.reasoning, { effort: 'medium' });
+
+      // Per-call override wins for that turn and does not leak to /responses/compact.
+      await client.sendMessage('turn 2', undefined, { reasoning: { effort: 'xhigh' } });
+      const respReqs = mock.requests.filter((r) => r.path === '/responses');
+      assert.deepEqual(respReqs[1].body.reasoning, { effort: 'xhigh' });
+
+      const compactReq = mock.requests.find((r) => r.path === '/responses/compact');
+      assert.ok(compactReq);
+      assert.equal('reasoning' in (compactReq.body ?? {}), false);
+    },
+  );
+});
+
+test('extraBody overrides reasoning only when explicitly set and streamMessage honors reasoningEffort', async () => {
+  await withClient(
+    { client: { reasoningEffort: 'low', extraBody: { temperature: 0.2 } } },
+    async (client, mock) => {
+      await client.sendMessage('keep client reasoning');
+      let body = mock.requests.at(-1).body;
+      assert.deepEqual(body.reasoning, { effort: 'low' });
+      assert.equal(body.temperature, 0.2);
+
+      await client.sendMessage('undefined extraBody does not clobber', undefined, {
+        extraBody: { reasoning: undefined, max_output_tokens: 64 },
+      });
+      body = mock.requests.at(-1).body;
+      assert.deepEqual(body.reasoning, { effort: 'low' });
+      assert.equal(body.max_output_tokens, 64);
+
+      await client.sendMessage('explicit extraBody overrides', undefined, {
+        extraBody: { reasoning: { effort: 'high' } },
+      });
+      assert.deepEqual(mock.requests.at(-1).body.reasoning, { effort: 'high' });
+
+      await client.streamMessage('stream override', { reasoningEffort: 'xhigh' });
+      assert.deepEqual(mock.requests.at(-1).body.reasoning, { effort: 'xhigh' });
+    },
+  );
+});
+
+test('invalid reasoning effort throws without mutating state', async () => {
+  await withClient({}, async (client) => {
+    const { GrokLoopClient } = await import('../dist/index.js');
+    assert.throws(
+      () => new GrokLoopClient('test-key', { reasoning: { effort: 'none' } }),
+      /invalid reasoning effort/i,
+    );
+    await assert.rejects(
+      () => client.sendMessage('bad', undefined, { reasoningEffort: 'bogus' }),
+      /invalid reasoning effort/i,
+    );
+    assert.equal(client.turnCount, 0);
+    assert.equal(client.messages.length, 0);
+  });
+});

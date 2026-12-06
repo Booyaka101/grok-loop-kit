@@ -26,7 +26,7 @@ if (!apiKey) {
   console.error('No XAI_API_KEY / GROK_API_KEY in env.');
   process.exit(1);
 }
-const model = process.env.GROK_MODEL || 'grok-4.5';
+const model = process.env.GROK_MODEL || 'grok-4.7';
 
 const results = [];
 const rec = (name, pass, detail) => {

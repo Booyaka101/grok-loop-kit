@@ -16,37 +16,99 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, Dict, List, Optional
 
-from .client import CompletionWithMeta, GrokLoopClient
+from .client import CompletionWithMeta, GrokLoopClient, ReasoningEffort
 
 
 class AsyncGrokLoopClient:
-    def __init__(self, api_key: str, **kwargs: Any) -> None:
-        self._c = GrokLoopClient(api_key, **kwargs)
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        _client: Optional[GrokLoopClient] = None,
+        **kwargs: Any,
+    ) -> None:
+        self._c = (
+            _client
+            if _client is not None
+            else GrokLoopClient(api_key, reasoning_effort=reasoning_effort, **kwargs)
+        )
 
     # --- async API ---
 
     async def send_message(
-        self, user_content: str, tools: Optional[List[Dict[str, Any]]] = None
+        self,
+        user_content: str,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
-        return await asyncio.to_thread(self._c.send_message, user_content, tools)
+        return await asyncio.to_thread(
+            self._c.send_message,
+            user_content,
+            tools,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+        )
 
     async def send_tool_outputs(
-        self, outputs: List[Dict[str, str]], tools: Optional[List[Dict[str, Any]]] = None
+        self,
+        outputs: List[Dict[str, str]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
-        return await asyncio.to_thread(self._c.send_tool_outputs, outputs, tools)
+        return await asyncio.to_thread(
+            self._c.send_tool_outputs,
+            outputs,
+            tools,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+        )
 
     async def stream_message(
         self,
         user_content: str,
         tools: Optional[List[Dict[str, Any]]] = None,
         on_token: Optional[Callable[[str], None]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
         # The sync generator yields tokens as they arrive; on_token fires from the
         # worker thread in real time. Returns the assembled final completion.
-        return await asyncio.to_thread(self._c.stream_message, user_content, tools, on_token)
+        return await asyncio.to_thread(
+            self._c.stream_message,
+            user_content,
+            tools,
+            on_token,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+        )
 
     async def compact(self) -> Dict[str, Any]:
         return await asyncio.to_thread(self._c.compact)
+
+    async def create_response(
+        self,
+        input_items: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._c.create_response,
+            input_items,
+            tools,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+        )
+
+    async def compact_input(self, input_items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._c.compact_input, input_items)
 
     # --- passthroughs ---
 
@@ -81,6 +143,14 @@ class AsyncGrokLoopClient:
     @property
     def estimated_tokens_saved(self) -> int:
         return self._c.estimated_tokens_saved
+
+    @property
+    def model(self) -> str:
+        return self._c.model
+
+    @property
+    def reasoning_effort(self) -> Optional[ReasoningEffort]:
+        return self._c.reasoning_effort
 
     @property
     def sync(self) -> GrokLoopClient:

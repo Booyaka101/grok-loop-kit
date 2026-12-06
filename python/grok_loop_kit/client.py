@@ -1,12 +1,13 @@
 """
 GrokLoopClient — a thin wrapper over xAI's Responses API that transparently
-applies Grok 4.5 context compaction inside an agent loop.
+applies Grok 4.7 context compaction inside an agent loop.
 
 Mirrors the TypeScript implementation. Uses only the standard library
 (urllib) so it has no runtime dependencies.
 
 Docs:
-  https://docs.x.ai/developers/grok-4-5
+  https://docs.x.ai/docs/models
+  https://docs.x.ai/developers/model-capabilities/text/reasoning
   https://docs.x.ai/developers/advanced-api-usage/context-compaction
 """
 
@@ -17,18 +18,33 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 InputItem = Dict[str, Any]
 Tool = Dict[str, Any]
+ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+
+VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 
 DEFAULT_COMPACT_EVERY = 8
 DEFAULT_COMPACT_AT_TOKENS = 8000
-DEFAULT_MODEL = "grok-4.5"
+DEFAULT_MODEL = "grok-4.7"
 DEFAULT_BASE_URL = "https://api.x.ai/v1"
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_BASE_MS = 500
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def validate_reasoning_effort(effort: Optional[str]) -> Optional[ReasoningEffort]:
+    """Validate optional reasoning effort against Grok 4.7 supported values."""
+    if effort is None:
+        return None
+    if not isinstance(effort, str) or effort not in VALID_REASONING_EFFORTS:
+        raise ValueError(
+            f"grok-loop-kit: invalid reasoning_effort {effort!r}; "
+            "expected one of low, medium, high, xhigh"
+        )
+    return effort  # type: ignore[return-value]
 
 
 @dataclass
@@ -122,7 +138,13 @@ def _default_stream(base_url, path, body, api_key, headers=None, timeout=None):
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(f"{base_url}{path}", data=data, method="POST", headers=hdrs)
-    resp = urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(
+            f"grok-loop-kit: POST {path} (stream) failed {exc.code}: {detail}"
+        ) from exc
     try:
         for raw in resp:
             line = raw.decode("utf-8").strip()
@@ -157,6 +179,7 @@ class GrokLoopClient:
         retry_base_ms: int = DEFAULT_RETRY_BASE_MS,
         on_compact: Optional[Callable[[CompactionEvent], None]] = None,
         extra_body: Optional[Dict[str, Any]] = None,
+        reasoning_effort: Optional[ReasoningEffort] = None,
         poster: Optional[Poster] = None,
         stream_poster: Optional[Callable[..., Any]] = None,
     ) -> None:
@@ -177,6 +200,7 @@ class GrokLoopClient:
         self.retry_base_ms = retry_base_ms
         self.on_compact = on_compact
         self.extra_body = extra_body or {}
+        self.reasoning_effort: Optional[ReasoningEffort] = validate_reasoning_effort(reasoning_effort)
         self._post_impl: Poster = poster or _default_post
         self._stream_impl = stream_poster or _default_stream
 
@@ -190,39 +214,52 @@ class GrokLoopClient:
         self._last_input_tokens = 0
 
     def send_message(
-        self, user_content: str, tools: Optional[List[Tool]] = None
+        self,
+        user_content: str,
+        tools: Optional[List[Tool]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
         """Send a user turn through the loop, auto-compacting when due."""
+        validate_reasoning_effort(reasoning_effort)
         self.messages.append({"role": "user", "content": user_content})
-        return self._run_turn(tools)
+        return self._run_turn(tools, reasoning_effort=reasoning_effort, extra_body=extra_body)
 
     def send_tool_outputs(
-        self, outputs: List[Dict[str, str]], tools: Optional[List[Tool]] = None
+        self,
+        outputs: List[Dict[str, str]],
+        tools: Optional[List[Tool]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
         """Submit tool-call results and continue the loop (counts as a turn)."""
+        validate_reasoning_effort(reasoning_effort)
         for o in outputs:
             self.messages.append(
                 {"type": "function_call_output", "call_id": o["call_id"], "output": o["output"]}
             )
-        return self._run_turn(tools)
+        return self._run_turn(tools, reasoning_effort=reasoning_effort, extra_body=extra_body)
 
     def stream_message(
         self,
         user_content: str,
         tools: Optional[List[Tool]] = None,
         on_token: Optional[Callable[[str], None]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
         """Stream a user turn: deltas go to ``on_token``; returns the final completion."""
+        validate_reasoning_effort(reasoning_effort)
         self.messages.append({"role": "user", "content": user_content})
         self.turn_count += 1
         self.turns_since_compact += 1
 
-        body: Dict[str, Any] = {"model": self.model, "input": self.messages}
-        if self.instructions:
-            body["instructions"] = self.instructions
-        if tools:
-            body["tools"] = tools
-        body.update(self.extra_body)
+        body = self._build_responses_body(
+            self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+        )
 
         text_parts: List[str] = []
         final: Optional[Dict[str, Any]] = None
@@ -248,6 +285,23 @@ class GrokLoopClient:
             "usage": {},
         }
         return self._finalize_turn(completion)
+
+    def create_response(
+        self,
+        input_items: List[InputItem],
+        tools: Optional[List[Tool]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Stateless one-shot completion against arbitrary input items (no transcript mutation)."""
+        return self._post_responses(
+            input_items, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+        )
+
+    def compact_input(self, input_items: List[InputItem]) -> Dict[str, Any]:
+        """Stateless one-shot compaction against arbitrary input items (no transcript mutation)."""
+        return self._post_compact(input_items)
 
     def get_tool_calls(self, completion: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Extract ``function_call`` items from a completion's output."""
@@ -319,10 +373,18 @@ class GrokLoopClient:
 
     # --- internal ---
 
-    def _run_turn(self, tools: Optional[List[Tool]]) -> CompletionWithMeta:
+    def _run_turn(
+        self,
+        tools: Optional[List[Tool]],
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+    ) -> CompletionWithMeta:
         self.turn_count += 1
         self.turns_since_compact += 1
-        completion = self._post_responses(self.messages, tools)
+        completion = self._post_responses(
+            self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+        )
         return self._finalize_turn(completion)
 
     def _finalize_turn(self, completion: Dict[str, Any]) -> CompletionWithMeta:
@@ -356,15 +418,41 @@ class GrokLoopClient:
             ),
         )
 
-    def _post_responses(
-        self, input_items: List[InputItem], tools: Optional[List[Tool]]
+    def _build_responses_body(
+        self,
+        input_items: List[InputItem],
+        tools: Optional[List[Tool]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"model": self.model, "input": input_items}
         if self.instructions:
             body["instructions"] = self.instructions
         if tools:
             body["tools"] = tools
-        body.update(self.extra_body)
+        if self.reasoning_effort is not None:
+            body["reasoning"] = {"effort": self.reasoning_effort}
+        if self.extra_body:
+            body.update({k: v for k, v in self.extra_body.items() if v is not None})
+        call_effort = validate_reasoning_effort(reasoning_effort)
+        if call_effort is not None:
+            body["reasoning"] = {"effort": call_effort}
+        if extra_body:
+            body.update({k: v for k, v in extra_body.items() if v is not None})
+        return body
+
+    def _post_responses(
+        self,
+        input_items: List[InputItem],
+        tools: Optional[List[Tool]],
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        body = self._build_responses_body(
+            input_items, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+        )
         return self._post("/responses", body)
 
     def _post_compact(self, input_items: List[InputItem]) -> Dict[str, Any]:

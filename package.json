@@ -1,7 +1,7 @@
 {
   "name": "grok-loop-kit",
-  "version": "1.1.0",
-  "description": "Auto-apply Grok 4.5 context compaction to xAI Responses API agent loops. Drop-in client that compacts every N turns or when a token budget is exceeded.",
+  "version": "1.2.0",
+  "description": "Auto-apply Grok 4.7 context compaction to xAI Responses API agent loops. Drop-in client that compacts every N turns or when a token budget is exceeded.",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -32,6 +32,7 @@
   },
   "keywords": [
     "grok",
+    "grok-4.7",
     "grok-4.5",
     "xai",
     "context-compaction",
