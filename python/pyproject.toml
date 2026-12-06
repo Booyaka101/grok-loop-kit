@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grok-loop-kit"
-version = "1.0.0"
+version = "1.2.0"
 description = "Auto-apply Grok 4.7 context compaction to xAI Responses API agent loops."
 readme = "README.md"
 requires-python = ">=3.9"

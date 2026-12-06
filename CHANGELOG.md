@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.2.0
+
+Grok 4.7 support, typed reasoning effort, and the Python LangChain/LangGraph adapter.
+
+- **Default model updated to `grok-4.7`**: updated `DEFAULTS.model` in TypeScript (`src/client.ts`, `src/langgraph.ts`) and `DEFAULT_MODEL` in Python (`grok_loop_kit.client`, `grok_loop_kit.langchain`). Still overridable per client via `model`.
+- **Typed `reasoning` effort**:
+  - TypeScript exports `ReasoningEffort` (`'low' | 'medium' | 'high' | 'xhigh'`) and `ReasoningConfig` (`{ effort?: ReasoningEffort }`), accepting `reasoning` and `reasoningEffort` in `GrokLoopOptions`, `CallOptions`, `GrokLoopChatModelFields`, and `GrokLoopCallOptions`.
+  - Python `GrokLoopClient`, `AsyncGrokLoopClient`, and `GrokLoopChatModel` accept `reasoning_effort` (validated against `{"low", "medium", "high", "xhigh"}`) at construction and per call, rejecting invalid values before mutating state.
+  - Serializes `reasoning: { effort }` on `/v1/responses` calls without leaking into `/v1/responses/compact`. In TypeScript, `extraBody.reasoning` overrides it only when explicitly set.
+- **Python LangChain / LangGraph adapter (`grok_loop_kit.langchain.GrokLoopChatModel`)**:
+  - Subclasses `BaseChatModel` with `api_key` env fallback (`XAI_API_KEY` / `GROK_API_KEY`), `model="grok-4.7"`, `compact_every=8`, `compact_at_tokens=8000`, `base_url`, `reasoning_effort`, and injectable `poster` for hermetic tests.
+  - `bind_tools` normalizes Pydantic models, LangChain tools, callables, and OpenAI/xAI dicts (preserving `strict`) to xAI's flat `{ type: "function", name, description, parameters }` shape.
+  - Converts `SystemMessage`, `HumanMessage`, `AIMessage` (with `tool_calls`), and `ToolMessage` (`function_call_output`), preserves and replays `grok-4.7` `reasoning` items via `AIMessage.additional_kwargs._grokReasoning` in both TypeScript and Python adapters, compacts history on cadence or token budget via `build_compacted_transcript`, implements sync `_generate` and async `_agenerate` (via `AsyncGrokLoopClient`), and attaches `_grokLoopKit` on `AIMessage.response_metadata` alongside `usage_metadata`.
+  - Guarded lazy export in `grok_loop_kit.__init__` and `[project.optional-dependencies] langchain = ["langchain-core>=0.3"]` in `pyproject.toml`, keeping the base package dependency-free.
+- Fixed TypeScript `GrokLoopChatModel` `turnsSinceCompact` reset and `onCompact` hook invocation on budget-triggered compaction, plus `strict` forwarding in `flattenOpenAiTool`.
+- Added `create_response` and `compact_input` on Python `GrokLoopClient` and `AsyncGrokLoopClient`, plus clean HTTP error surfacing on Python `stream_message`.
+
+## 1.1.0
+
+Node engine floor alignment and TypeScript 7 type-resolution fix.
+
+- **Node `>=20` required**: updated `package.json` `engines.node` from `>=18` to `>=20` to match `@langchain/core` (which requires `globalThis.crypto` from Node 19+).
+- **TypeScript 7 readiness**: added `"types": ["node"]` to `tsconfig.json` so `@types/node` resolves cleanly under TypeScript 7.
+
 ## 1.0.0
 
 First stable release.
