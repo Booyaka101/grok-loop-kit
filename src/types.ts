@@ -1,9 +1,18 @@
 /**
  * Types for the xAI Responses API surface that grok-loop-kit touches.
  * Kept intentionally small — we only model the fields the loop reads/writes.
- * See https://docs.x.ai/developers/grok-4-5 and
+ * See https://docs.x.ai/docs/models,
+ * https://docs.x.ai/developers/model-capabilities/text/reasoning, and
  * https://docs.x.ai/developers/advanced-api-usage/context-compaction
  */
+
+/** Reasoning effort level supported by Grok 4.7 on the Responses API. */
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
+/** Reasoning configuration sent on POST /v1/responses requests. */
+export interface ReasoningConfig {
+  effort?: ReasoningEffort;
+}
 
 /** A plain chat message in the Responses API `input` array. */
 export interface ResponsesMessage {
@@ -154,6 +163,10 @@ export interface CallOptions {
   tools?: Tool[];
   /** Abort this request (combined with the client's `timeoutMs`). */
   signal?: AbortSignal;
+  /** Reasoning config overriding the client default for this request. */
+  reasoning?: ReasoningConfig;
+  /** Shorthand for `reasoning: { effort }` for this request. */
+  reasoningEffort?: ReasoningEffort;
   /** Extra top-level body fields merged into this request (e.g. temperature). */
   extraBody?: Record<string, unknown>;
 }
@@ -164,12 +177,16 @@ export interface GrokLoopOptions {
   compactEvery?: number;
   /** Compact once accumulated tokens exceed this. Default 8000. */
   compactAtTokens?: number;
-  /** Model id. Default 'grok-4.5'. */
+  /** Model id. Default 'grok-4.7'. */
   model?: string;
   /** API base URL. Default 'https://api.x.ai/v1'. */
   baseUrl?: string;
   /** Optional system prompt sent as `instructions`. */
   instructions?: string;
+  /** Default reasoning config sent on `/v1/responses` calls. */
+  reasoning?: ReasoningConfig;
+  /** Shorthand for `reasoning: { effort }`. */
+  reasoningEffort?: ReasoningEffort;
   /** Extra HTTP headers merged into every request. */
   headers?: Record<string, string>;
   /** Per-request timeout in ms. Omit for no timeout. */

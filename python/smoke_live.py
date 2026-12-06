@@ -21,7 +21,7 @@ if not api_key:
 client = GrokLoopClient(
     api_key,
     compact_every=4,
-    model=os.environ.get("GROK_MODEL", "grok-4.5"),
+    model=os.environ.get("GROK_MODEL", "grok-4.7"),
     on_compact=lambda e: print(
         f"  · compaction #{e.totalCompactions} at turn {e.atTurn}, dropped {e.droppedMessageCount} msgs"
     ),

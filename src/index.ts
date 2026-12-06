@@ -16,6 +16,8 @@ export type {
   GrokLoopState,
   RawCompaction,
   RawCompletion,
+  ReasoningConfig,
+  ReasoningEffort,
   ResponsesInputItem,
   ResponsesMessage,
   ResponseOutputItem,

@@ -69,7 +69,7 @@ export function createMockServer(opts = {}) {
       if (req.url?.endsWith('/responses/compact')) {
         const n = Array.isArray(body.input) ? body.input.length : 0;
         calls.compact += 1;
-        requests.push({ path: '/responses/compact', input: body.input });
+        requests.push({ path: '/responses/compact', input: body.input, body });
         // opts.compactionArrayOutput mimics the REAL API: a verbatim compaction
         // item with encrypted_content. Default mimics the brief's string form.
         const output = opts.compactionArrayOutput

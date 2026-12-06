@@ -1,5 +1,5 @@
 /**
- * LIVE test of the LangGraph adapter against real Grok 4.5. Spends a few cents.
+ * LIVE test of the LangGraph adapter against real Grok 4.7. Spends a few cents.
  *   XAI_API_KEY=xai-...  node scripts/langgraph-live.mjs
  * Needs: npm install @langchain/core @langchain/langgraph zod
  */

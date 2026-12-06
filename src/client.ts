@@ -7,29 +7,54 @@ import type {
   GrokLoopState,
   RawCompaction,
   RawCompletion,
+  ReasoningConfig,
+  ReasoningEffort,
   ResponsesInputItem,
   Tool,
   ToolOutput,
 } from './types.js';
 
 /** Per-request overrides threaded through the HTTP layer. */
-type PerCall = { signal?: AbortSignal; extraBody?: Record<string, unknown> };
+type PerCall = Omit<CallOptions, 'tools'>;
 
 const DEFAULTS = {
   compactEvery: 8,
   compactAtTokens: 8000,
-  model: 'grok-4.5',
+  model: 'grok-4.7',
   baseUrl: 'https://api.x.ai/v1',
   maxRetries: 2,
   retryBaseMs: 500,
 } as const;
 
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh']);
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+function resolveReasoningEffort(
+  reasoning?: ReasoningConfig,
+  reasoningEffort?: ReasoningEffort,
+): ReasoningEffort | undefined {
+  if (reasoning !== undefined && (typeof reasoning !== 'object' || reasoning === null || Array.isArray(reasoning))) {
+    throw new Error('grok-loop-kit: reasoning must be an object with an optional effort field');
+  }
+  const effort = reasoning?.effort ?? reasoningEffort;
+  if (effort !== undefined && !VALID_REASONING_EFFORTS.has(effort)) {
+    throw new Error(
+      `grok-loop-kit: invalid reasoning effort "${String(effort)}"; expected one of low, medium, high, xhigh`,
+    );
+  }
+  return effort;
+}
+
+function assignDefined(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const [k, v] of Object.entries(source)) {
+    if (v !== undefined) target[k] = v;
+  }
+}
+
 /**
  * A thin wrapper over xAI's Responses API that transparently applies
- * Grok 4.5 context compaction inside an agent loop.
+ * Grok 4.7 context compaction inside an agent loop.
  *
  * Each `sendMessage` appends the user turn, calls POST /v1/responses, and —
  * when the turn count hits a `compactEvery` boundary or accumulated tokens
@@ -48,6 +73,7 @@ export class GrokLoopClient {
   readonly baseUrl: string;
   readonly maxRetries: number;
   readonly retryBaseMs: number;
+  readonly reasoningEffort?: ReasoningEffort;
 
   /** Rolling transcript sent to the API. Reset to the compaction item on compaction. */
   messages: ResponsesInputItem[] = [];
@@ -86,6 +112,7 @@ export class GrokLoopClient {
     this.timeoutMs = opts.timeoutMs;
     this.onCompact = opts.onCompact;
     this.extraBody = opts.extraBody;
+    this.reasoningEffort = resolveReasoningEffort(opts.reasoning, opts.reasoningEffort);
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== 'function') {
       throw new Error('grok-loop-kit: no fetch available; pass opts.fetch on older runtimes');
@@ -100,8 +127,9 @@ export class GrokLoopClient {
   async sendMessage(
     userContent: string,
     tools?: Tool[],
-    opts?: Pick<CallOptions, 'signal' | 'extraBody'>,
+    opts?: Omit<CallOptions, 'tools'>,
   ): Promise<CompletionWithMeta> {
+    resolveReasoningEffort(opts?.reasoning, opts?.reasoningEffort);
     this.messages.push({ role: 'user', content: userContent });
     return this.runTurn(tools, opts);
   }
@@ -113,8 +141,9 @@ export class GrokLoopClient {
   async sendToolOutputs(
     outputs: ToolOutput[],
     tools?: Tool[],
-    opts?: Pick<CallOptions, 'signal' | 'extraBody'>,
+    opts?: Omit<CallOptions, 'tools'>,
   ): Promise<CompletionWithMeta> {
+    resolveReasoningEffort(opts?.reasoning, opts?.reasoningEffort);
     for (const o of outputs) {
       this.messages.push({ type: 'function_call_output', call_id: o.call_id, output: o.output });
     }
@@ -216,25 +245,27 @@ export class GrokLoopClient {
    */
   async streamMessage(
     userContent: string,
-    opts: {
-      tools?: Tool[];
-      onToken?: (delta: string) => void;
-      signal?: AbortSignal;
-      extraBody?: Record<string, unknown>;
-    } = {},
+    opts: CallOptions & { onToken?: (delta: string) => void } = {},
   ): Promise<CompletionWithMeta> {
+    // Validate per-call reasoning before mutating transcript state.
+    const perCall: PerCall = {
+      signal: opts.signal,
+      reasoning: opts.reasoning,
+      reasoningEffort: opts.reasoningEffort,
+      extraBody: opts.extraBody,
+    };
+    resolveReasoningEffort(perCall.reasoning, perCall.reasoningEffort);
     this.messages.push({ role: 'user', content: userContent });
     this.turnCount += 1;
     this.turnsSinceCompact += 1;
-    const completion = await this.streamResponses(this.messages, opts.tools, opts.onToken, {
-      signal: opts.signal,
-      extraBody: opts.extraBody,
-    });
+    const completion = await this.streamResponses(this.messages, opts.tools, opts.onToken, perCall);
     return this.finalizeTurn(completion);
   }
 
   /** One model round-trip against the current transcript + optional compaction. */
   private async runTurn(tools?: Tool[], perCall?: PerCall): Promise<CompletionWithMeta> {
+    // Validate per-call reasoning before incrementing turn counters.
+    resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort);
     this.turnCount += 1;
     this.turnsSinceCompact += 1;
     const completion = await this.postResponses(this.messages, tools, perCall);
@@ -274,16 +305,30 @@ export class GrokLoopClient {
     };
   }
 
+  private buildResponsesBody(
+    input: ResponsesInputItem[],
+    tools?: Tool[],
+    perCall?: PerCall,
+    stream = false,
+  ): Record<string, unknown> {
+    const body: Record<string, unknown> = { model: this.model, input };
+    if (stream) body.stream = true;
+    if (this.instructions) body.instructions = this.instructions;
+    if (tools && tools.length) body.tools = tools;
+    if (this.reasoningEffort) body.reasoning = { effort: this.reasoningEffort };
+    if (this.extraBody) assignDefined(body, this.extraBody);
+    const callEffort = resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort);
+    if (callEffort) body.reasoning = { effort: callEffort };
+    if (perCall?.extraBody) assignDefined(body, perCall.extraBody);
+    return body;
+  }
+
   private async postResponses(
     input: ResponsesInputItem[],
     tools?: Tool[],
     perCall?: PerCall,
   ): Promise<RawCompletion> {
-    const body: Record<string, unknown> = { model: this.model, input };
-    if (this.instructions) body.instructions = this.instructions;
-    if (tools && tools.length) body.tools = tools;
-    Object.assign(body, this.extraBody, perCall?.extraBody);
-    return this.post<RawCompletion>('/responses', body, perCall);
+    return this.post<RawCompletion>('/responses', this.buildResponsesBody(input, tools, perCall), perCall);
   }
 
   private async postCompact(input: ResponsesInputItem[], perCall?: PerCall): Promise<RawCompaction> {
@@ -300,10 +345,7 @@ export class GrokLoopClient {
     onToken?: (delta: string) => void,
     perCall?: PerCall,
   ): Promise<RawCompletion> {
-    const body: Record<string, unknown> = { model: this.model, input, stream: true };
-    if (this.instructions) body.instructions = this.instructions;
-    if (tools && tools.length) body.tools = tools;
-    Object.assign(body, this.extraBody, perCall?.extraBody);
+    const body = this.buildResponsesBody(input, tools, perCall, true);
 
     const res = await this.fetchImpl(`${this.baseUrl}/responses`, {
       method: 'POST',

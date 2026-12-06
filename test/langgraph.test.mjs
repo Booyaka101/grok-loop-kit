@@ -107,3 +107,28 @@ test('compactEvery schedule compacts every Nth generation', async () => {
     assert.equal(model.totalCompactions, 1);
   });
 });
+
+test('GrokLoopChatModel defaults to grok-4.7 and forwards reasoning options', async () => {
+  const mock = createMockServer();
+  const port = await mock.listen();
+  const model = new GrokLoopChatModel({
+    apiKey: 'test-key',
+    reasoning: { effort: 'medium' },
+    grokLoop: { baseUrl: `http://127.0.0.1:${port}/v1`, compactEvery: 2 },
+  });
+  try {
+    assert.equal(model.engine.model, 'grok-4.7');
+    await model.invoke([new HumanMessage('turn 1')]);
+    assert.equal(mock.requests[0].body.model, 'grok-4.7');
+    assert.deepEqual(mock.requests[0].body.reasoning, { effort: 'medium' });
+
+    await model.invoke([new HumanMessage('turn 1'), new AIMessage('ok'), new HumanMessage('turn 2')], {
+      reasoningEffort: 'xhigh',
+    });
+    const compactReq = mock.requests.find((r) => r.path === '/responses/compact');
+    assert.equal('reasoning' in compactReq.body, false);
+    assert.deepEqual(mock.requests.at(-1).body.reasoning, { effort: 'xhigh' });
+  } finally {
+    await mock.close();
+  }
+});

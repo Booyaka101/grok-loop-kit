@@ -13,25 +13,39 @@ import type { BaseLanguageModelInput } from '@langchain/core/language_models/bas
 import type { AIMessageChunk } from '@langchain/core/messages';
 
 import { GrokLoopClient, buildCompactedTranscript, extractAssistantText } from './client.js';
-import type { GrokLoopKitMeta, GrokLoopOptions, ResponsesInputItem, Tool } from './types.js';
+import type {
+  GrokLoopKitMeta,
+  GrokLoopOptions,
+  ReasoningConfig,
+  ReasoningEffort,
+  ResponsesInputItem,
+  Tool,
+} from './types.js';
 
-/** Call options for GrokLoopChatModel (adds `tools` to the base options). */
+/** Call options for GrokLoopChatModel (adds `tools` and `reasoning` to the base options). */
 export interface GrokLoopCallOptions extends BaseChatModelCallOptions {
   tools?: Tool[];
+  reasoning?: ReasoningConfig;
+  reasoningEffort?: ReasoningEffort;
+  extraBody?: Record<string, unknown>;
 }
 
 export interface GrokLoopChatModelFields extends BaseChatModelParams {
   /** xAI API key. Falls back to XAI_API_KEY / GROK_API_KEY. */
   apiKey?: string;
-  /** Model id (default 'grok-4.5'). */
+  /** Model id (default 'grok-4.7'). */
   model?: string;
+  /** Default reasoning config sent on `/v1/responses` calls. */
+  reasoning?: ReasoningConfig;
+  /** Shorthand for `reasoning: { effort }`. */
+  reasoningEffort?: ReasoningEffort;
   /** grok-loop-kit compaction options (compactEvery, compactAtTokens, baseUrl, ...). */
   grokLoop?: GrokLoopOptions;
 }
 
 /**
  * A LangChain chat model that runs completions through xAI's Responses API with
- * automatic Grok 4.5 context compaction. Drop it into a LangGraph agent (e.g.
+ * automatic Grok 4.7 context compaction. Drop it into a LangGraph agent (e.g.
  * `createReactAgent`) and long runs stay within the context window.
  *
  * It extends `BaseChatModel` (not `ChatOpenAI`) so `withConfig`/`bindTools`
@@ -62,12 +76,19 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
       fields.apiKey ?? process.env.XAI_API_KEY ?? process.env.GROK_API_KEY ?? '';
     const grokOpts = fields.grokLoop ?? {};
     const baseUrl = grokOpts.baseUrl ?? 'https://api.x.ai/v1';
-    const model = grokOpts.model ?? fields.model ?? 'grok-4.5';
+    const model = grokOpts.model ?? fields.model ?? 'grok-4.7';
+    const effort =
+      grokOpts.reasoning?.effort ??
+      grokOpts.reasoningEffort ??
+      fields.reasoning?.effort ??
+      fields.reasoningEffort;
 
     this.engine = new GrokLoopClient(apiKey || 'grok-loop-kit-placeholder', {
       ...grokOpts,
       baseUrl,
       model,
+      reasoning: effort ? { effort } : grokOpts.reasoning ?? fields.reasoning,
+      reasoningEffort: effort,
     });
     this.compactEvery = grokOpts.compactEvery ?? 8;
     this.compactAtTokens = grokOpts.compactAtTokens ?? 8000;
@@ -114,6 +135,9 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     const completion = await this.engine.createResponse(input, {
       tools,
       signal: options?.signal,
+      reasoning: options?.reasoning,
+      reasoningEffort: options?.reasoningEffort,
+      extraBody: options?.extraBody,
     });
 
     const text = extractAssistantText(completion);
