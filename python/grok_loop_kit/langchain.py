@@ -55,6 +55,7 @@ from .client import (
     Tool,
     build_compacted_transcript,
     extract_assistant_text,
+    validate_reasoning_effort,
 )
 
 if TYPE_CHECKING:
@@ -110,6 +111,13 @@ def _message_to_input(msg: BaseMessage) -> List[InputItem]:
         ]
     if msg_type == "ai":
         items: List[InputItem] = []
+        additional = getattr(msg, "additional_kwargs", None)
+        if isinstance(additional, Mapping):
+            raw_reasoning = additional.get("_grokReasoning")
+            if isinstance(raw_reasoning, list):
+                for r in raw_reasoning:
+                    if isinstance(r, Mapping):
+                        items.append(dict(r))
         text = _message_to_text(msg)
         if text:
             items.append({"role": "assistant", "content": text})
@@ -288,6 +296,12 @@ class GrokLoopChatModel(BaseChatModel):
         Optional[ReasoningEffort],
         Optional[Dict[str, Any]],
     ]:
+        reasoning = kwargs.get("reasoning")
+        effort = kwargs.get("reasoning_effort")
+        if effort is None and isinstance(reasoning, Mapping):
+            effort = reasoning.get("effort")
+        validated_effort = validate_reasoning_effort(effort)
+
         self._gen_count += 1
         self._turns_since_compact += 1
         input_items = [item for msg in messages for item in _message_to_input(msg)]
@@ -300,15 +314,11 @@ class GrokLoopChatModel(BaseChatModel):
 
         raw_tools = kwargs.get("tools")
         tools = [_maybe_xai_tool(t) for t in raw_tools] if raw_tools else None
-        reasoning = kwargs.get("reasoning")
-        effort = kwargs.get("reasoning_effort")
-        if effort is None and isinstance(reasoning, Mapping):
-            effort = reasoning.get("effort")
         extra_body: Dict[str, Any] = dict(kwargs.get("extra_body") or {})
         if kwargs.get("tool_choice") is not None:
             extra_body["tool_choice"] = kwargs["tool_choice"]
 
-        return input_items, compact_parts, tools, effort, (extra_body or None)
+        return input_items, compact_parts, tools, validated_effort, (extra_body or None)
 
     def _apply_compaction(
         self, compaction: Dict[str, Any], head: List[InputItem], tail: List[InputItem]
@@ -337,6 +347,11 @@ class GrokLoopChatModel(BaseChatModel):
 
     def _build_chat_result(self, completion: Dict[str, Any]) -> ChatResult:
         text = extract_assistant_text(completion)
+        reasoning_items = [
+            dict(item)
+            for item in (completion.get("output") or [])
+            if isinstance(item, Mapping) and item.get("type") == "reasoning"
+        ]
         tool_calls = [
             {
                 "id": c.get("call_id") or c.get("id") or "",
@@ -360,16 +375,20 @@ class GrokLoopChatModel(BaseChatModel):
         out_tok = int(usage.get("output_tokens") or 0)
         tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
 
-        message = AIMessage(
-            content=text,
-            tool_calls=tool_calls,
-            response_metadata={"_grokLoopKit": meta_dict, "usage": usage},
-            usage_metadata={
+        ai_kwargs: Dict[str, Any] = {
+            "content": text,
+            "tool_calls": tool_calls,
+            "response_metadata": {"_grokLoopKit": meta_dict, "usage": usage},
+            "usage_metadata": {
                 "input_tokens": in_tok,
                 "output_tokens": out_tok,
                 "total_tokens": tot_tok,
             },
-        )
+        }
+        if reasoning_items:
+            ai_kwargs["additional_kwargs"] = {"_grokReasoning": reasoning_items}
+
+        message = AIMessage(**ai_kwargs)
         return ChatResult(
             generations=[ChatGeneration(message=message)],
             llm_output={

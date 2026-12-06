@@ -12,7 +12,12 @@ import type { Runnable } from '@langchain/core/runnables';
 import type { BaseLanguageModelInput } from '@langchain/core/language_models/base';
 import type { AIMessageChunk } from '@langchain/core/messages';
 
-import { GrokLoopClient, buildCompactedTranscript, extractAssistantText } from './client.js';
+import {
+  GrokLoopClient,
+  buildCompactedTranscript,
+  extractAssistantText,
+  resolveReasoningEffort,
+} from './client.js';
 import type {
   GrokLoopKitMeta,
   GrokLoopOptions,
@@ -68,6 +73,8 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
   lastMeta: GrokLoopKitMeta | null = null;
 
   private genCount = 0;
+  private turnsSinceCompact = 0;
+  private readonly onCompact?: GrokLoopOptions['onCompact'];
   private boundTools?: Tool[];
 
   constructor(fields: GrokLoopChatModelFields = {}) {
@@ -92,6 +99,7 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     });
     this.compactEvery = grokOpts.compactEvery ?? 8;
     this.compactAtTokens = grokOpts.compactAtTokens ?? 8000;
+    this.onCompact = grokOpts.onCompact;
   }
 
   override _llmType(): string {
@@ -114,7 +122,9 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     options: this['ParsedCallOptions'],
     runManager?: CallbackManagerForLLMRun,
   ): Promise<ChatResult> {
+    resolveReasoningEffort(options?.reasoning, options?.reasoningEffort);
     this.genCount += 1;
+    this.turnsSinceCompact += 1;
     let input = messages.flatMap(messageToInput);
 
     // Compact the incoming history when it's long or over the token budget.
@@ -128,6 +138,14 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
       const recordTokens = compaction.usage?.output_tokens ?? 0;
       this.estimatedTokensSaved += Math.max(0, preTokens - recordTokens);
       this.totalCompactions += 1;
+      this.turnsSinceCompact = 0;
+      this.onCompact?.({
+        totalCompactions: this.totalCompactions,
+        estimatedTokensSaved: this.estimatedTokensSaved,
+        droppedMessageCount: compaction.usage?.dropped_message_count ?? head.length,
+        atTurn: this.genCount,
+        compaction,
+      });
       input = [...buildCompactedTranscript(compaction), ...tail];
     }
 
@@ -141,6 +159,7 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     });
 
     const text = extractAssistantText(completion);
+    const reasoningItems = (completion.output ?? []).filter((item) => item.type === 'reasoning');
     const toolCalls = this.engine.getToolCalls(completion).map((c) => ({
       id: c.call_id ?? c.id ?? '',
       name: c.name ?? '',
@@ -149,7 +168,7 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     }));
 
     this.lastMeta = {
-      turnsSinceCompact: this.genCount % this.compactEvery,
+      turnsSinceCompact: this.turnsSinceCompact,
       estimatedTokensSaved: this.estimatedTokensSaved,
       totalCompactions: this.totalCompactions,
     };
@@ -157,6 +176,7 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     const message = new AIMessage({
       content: text,
       tool_calls: toolCalls,
+      ...(reasoningItems.length ? { additional_kwargs: { _grokReasoning: reasoningItems } } : {}),
       response_metadata: { _grokLoopKit: this.lastMeta, usage: completion.usage },
       usage_metadata: {
         input_tokens: completion.usage?.input_tokens ?? 0,
@@ -197,6 +217,12 @@ function messageToInput(msg: BaseMessage): ResponsesInputItem[] {
   if (type === 'ai') {
     const ai = msg as AIMessage;
     const items: ResponsesInputItem[] = [];
+    const rawReasoning = (ai.additional_kwargs as Record<string, unknown> | undefined)?._grokReasoning;
+    if (Array.isArray(rawReasoning)) {
+      for (const r of rawReasoning) {
+        if (r && typeof r === 'object') items.push(r as ResponsesInputItem);
+      }
+    }
     const text = messageToText(msg);
     if (text) items.push({ role: 'assistant', content: text });
     for (const tc of ai.tool_calls ?? []) {
@@ -240,14 +266,19 @@ function maybeXai(tool: Tool): Tool {
 }
 
 function flattenOpenAiTool(tool: unknown): Tool {
-  const t = tool as { type?: string; function?: { name?: string; description?: string; parameters?: unknown } };
+  const t = tool as {
+    type?: string;
+    function?: { name?: string; description?: string; parameters?: unknown; strict?: boolean };
+  };
   if (t.function) {
-    return {
+    const out: Tool = {
       type: 'function',
       name: t.function.name,
       description: t.function.description,
       parameters: t.function.parameters,
-    } as Tool;
+    };
+    if (t.function.strict !== undefined) out.strict = t.function.strict;
+    return out;
   }
   return t as Tool;
 }

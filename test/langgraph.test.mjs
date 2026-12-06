@@ -132,3 +132,50 @@ test('GrokLoopChatModel defaults to grok-4.7 and forwards reasoning options', as
     await mock.close();
   }
 });
+
+test('budget-triggered compaction resets turnsSinceCompact and fires onCompact', async () => {
+  const events = [];
+  await withModel(
+    {},
+    { compactEvery: 8, compactAtTokens: 50, onCompact: (e) => events.push(e) },
+    async (model) => {
+      const res = await model.invoke([
+        new HumanMessage('This is a long first message to cross the tiny token budget.'),
+        new AIMessage('And a long assistant reply pushing estimated tokens past fifty.'),
+        new HumanMessage('Follow-up turn.'),
+      ]);
+      assert.equal(model.totalCompactions, 1);
+      assert.equal(res.response_metadata._grokLoopKit.turnsSinceCompact, 0);
+      assert.equal(events.length, 1);
+      assert.equal(events[0].atTurn, 1);
+    },
+  );
+});
+
+test('invalid per-call reasoningEffort throws without mutating state or calling compact', async () => {
+  await withModel({}, { compactEvery: 1 }, async (model, mock) => {
+    await assert.rejects(
+      () =>
+        model.invoke([new HumanMessage('hi'), new AIMessage('ok'), new HumanMessage('next')], {
+          reasoningEffort: 'none',
+        }),
+      /invalid reasoning effort/i,
+    );
+    assert.equal(model.totalCompactions, 0);
+    assert.equal(mock.calls.compact, 0);
+    assert.equal(mock.calls.responses, 0);
+  });
+});
+
+test('GrokLoopChatModel preserves and replays reasoning items via additional_kwargs', async () => {
+  await withModel({ emitReasoning: true }, {}, async (model, mock) => {
+    const first = await model.invoke([new HumanMessage('think carefully')]);
+    const reasoning = first.additional_kwargs?._grokReasoning;
+    assert.ok(Array.isArray(reasoning) && reasoning.length === 1);
+    assert.equal(reasoning[0].type, 'reasoning');
+
+    await model.invoke([new HumanMessage('think carefully'), first, new HumanMessage('continue')]);
+    const sent = mock.requests.at(-1).input;
+    assert.ok(sent.some((item) => item.type === 'reasoning' && item.id === reasoning[0].id));
+  });
+});

@@ -7,6 +7,7 @@ Uses an injected `poster` that mimics the mock server, so tests are hermetic.
 """
 
 import asyncio
+import importlib.util
 import os
 import sys
 import types
@@ -428,11 +429,20 @@ def _with_langchain_stub():
     class AIMessage(BaseMessage):
         type = "ai"
 
-        def __init__(self, content="", tool_calls=None, response_metadata=None, usage_metadata=None, **kwargs):
+        def __init__(
+            self,
+            content="",
+            tool_calls=None,
+            response_metadata=None,
+            usage_metadata=None,
+            additional_kwargs=None,
+            **kwargs,
+        ):
             super().__init__(content, **kwargs)
             self.tool_calls = tool_calls or []
             self.response_metadata = response_metadata or {}
             self.usage_metadata = usage_metadata
+            self.additional_kwargs = additional_kwargs or {}
 
     class ToolMessage(BaseMessage):
         type = "tool"
@@ -601,7 +611,79 @@ def test_langchain_chat_model_loop():
         ])
         assert budget_model.total_compactions == 1
         assert budget_res.response_metadata["_grokLoopKit"]["turnsSinceCompact"] == 0
+
+        # Invalid per-call reasoning_effort rejects before compacting or mutating state.
+        compact_before = len(compact_bodies)
+        resp_before = state["responses"]
+        try:
+            budget_model.invoke(
+                [HumanMessage("a"), AIMessage("b"), HumanMessage("c")],
+                reasoning_effort="none",
+            )
+            raise AssertionError("expected ValueError")
+        except ValueError as exc:
+            assert "invalid reasoning_effort" in str(exc)
+        assert len(compact_bodies) == compact_before
+        assert state["responses"] == resp_before
+
+        # Reasoning items are preserved on additional_kwargs and replayed verbatim.
+        r_poster, r_state = make_mock_poster(emit_reasoning=True)
+        r_model = GrokLoopChatModel(poster=r_poster)
+        first = r_model.invoke([HumanMessage("think")])
+        stored = first.additional_kwargs.get("_grokReasoning")
+        assert isinstance(stored, list) and stored[0]["type"] == "reasoning"
+        r_model.invoke([HumanMessage("think"), first, HumanMessage("follow up")])
+        assert any(
+            item.get("type") == "reasoning" and item.get("id") == stored[0]["id"]
+            for item in r_state["bodies"][-1]["input"]
+        )
     print("OK: GrokLoopChatModel multi-turn tool loop + async + compaction")
+
+
+def test_real_langchain_core_if_installed():
+    if importlib.util.find_spec("langchain_core") is None:
+        print("SKIP: langchain-core not installed")
+        return
+
+    from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+    from pydantic import BaseModel, Field
+    from grok_loop_kit import GrokLoopChatModel
+
+    class GetWeather(BaseModel):
+        city: str = Field(description="City name")
+
+    poster, state = make_mock_poster(compaction_array=True, emit_tool_call=True, emit_reasoning=True)
+    compact_bodies = []
+
+    def tracking_poster(base_url, path, body, api_key, headers=None, timeout=None):
+        if path == "/responses/compact":
+            compact_bodies.append(body)
+        return poster(base_url, path, body, api_key, headers, timeout)
+
+    model = GrokLoopChatModel(
+        api_key="test-key",
+        model="grok-4.7",
+        reasoning_effort="medium",
+        compact_every=4,
+        poster=tracking_poster,
+    )
+    bound = model.bind_tools([GetWeather])
+    msgs = [SystemMessage(content="Be concise."), HumanMessage(content="Weather in Tokyo?")]
+    r1 = bound.invoke(msgs)
+    assert r1.additional_kwargs["_grokReasoning"][0]["type"] == "reasoning"
+    msgs.extend([r1, ToolMessage(content="18C sunny", tool_call_id=r1.tool_calls[0]["id"])])
+    r2 = bound.invoke(msgs)
+    assert any(item.get("type") == "reasoning" for item in state["bodies"][1]["input"])
+    msgs.extend([r2, HumanMessage(content="Kyoto?")])
+    r3 = bound.invoke(msgs)
+    msgs.extend([r3, ToolMessage(content="20C clear", tool_call_id=r3.tool_calls[0]["id"])])
+    r4 = bound.invoke(msgs)
+    assert len(compact_bodies) == 1
+    assert r4.response_metadata["_grokLoopKit"]["totalCompactions"] == 1
+    ar = asyncio.run(bound.ainvoke([HumanMessage(content="async")], reasoning_effort="xhigh"))
+    assert len(ar.tool_calls) == 1 and ar.tool_calls[0]["name"] == "get_weather"
+    assert state["bodies"][-1]["reasoning"] == {"effort": "xhigh"}
+    print("OK: real langchain-core GrokLoopChatModel integration")
 
 
 def test_stream_http_error_raises_runtime_error():
@@ -664,6 +746,7 @@ if __name__ == "__main__":
         test_guarded_langchain_import_error,
         test_langchain_chat_model_loop,
         test_stream_http_error_raises_runtime_error,
+        test_real_langchain_core_if_installed,
     ]:
         fn()
     print("\nAll Python acceptance tests passed.")

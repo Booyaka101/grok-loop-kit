@@ -30,7 +30,7 @@ const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-function resolveReasoningEffort(
+export function resolveReasoningEffort(
   reasoning?: ReasoningConfig,
   reasoningEffort?: ReasoningEffort,
 ): ReasoningEffort | undefined {
