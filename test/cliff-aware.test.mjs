@@ -6,6 +6,7 @@ import {
   PINNED_LEDGER_HEADER,
   estimateInputTokens,
   normalizePinnedInvariants,
+  splitPreFlightCompaction,
 } from '../dist/index.js';
 import { GrokLoopChatModel } from '../dist/langgraph.js';
 import { createMockServer } from './mock-server.mjs';
@@ -466,6 +467,61 @@ test('GrokLoopChatModel supports cliff-aware pre-flight guard, premature skip, a
       assert.equal(warnings[0].source, 'post-compaction-reply');
     },
   );
+});
+
+test('splitPreFlightCompaction keeps parallel function_call and function_call_output batches paired when pendingCount is 1', async () => {
+  const transcript = [
+    { role: 'user', content: 'u0' },
+    { role: 'assistant', content: 'a0' },
+    { type: 'reasoning', id: 'rs_1', summary: [] },
+    { type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'weather', arguments: '{"city":"Tokyo"}' },
+    { type: 'function_call', id: 'fc_2', call_id: 'c2', name: 'weather', arguments: '{"city":"Kyoto"}' },
+    { type: 'function_call_output', call_id: 'c1', output: '18C sunny' },
+    { type: 'function_call_output', call_id: 'c2', output: '20C clear' },
+  ];
+
+  const { head, tail } = splitPreFlightCompaction(transcript, 1);
+  assert.equal(head.length, 2);
+  assert.deepEqual(
+    tail.map((item) => item.call_id ?? item.type),
+    ['reasoning', 'c1', 'c2', 'c1', 'c2'],
+  );
+
+  // End-to-end GrokLoopChatModel head compaction on parallel ToolMessages keeps all calls/outputs paired.
+  await withMock({ tokenEstimateUsage: true, compactionArrayOutput: true }, async (baseUrl, mock) => {
+    const model = new GrokLoopChatModel({
+      apiKey: 'test-key',
+      grokLoop: {
+        baseUrl,
+        costPolicy: 'cliff-aware',
+        cliffTokens: 4_000,
+        cliffMarginTokens: 400,
+        compactEvery: 50,
+        compactAtTokens: 50_000,
+        minCompactedTokens: 100,
+      },
+    });
+    await model.invoke([
+      new HumanMessage('H'.repeat(14_000)),
+      new AIMessage('A'.repeat(2_000)),
+      new AIMessage({
+        content: '',
+        tool_calls: [
+          { id: 'c1', name: 'weather', args: { city: 'Tokyo' } },
+          { id: 'c2', name: 'weather', args: { city: 'Kyoto' } },
+        ],
+      }),
+      new ToolMessage({ content: '18C sunny', tool_call_id: 'c1' }),
+      new ToolMessage({ content: '20C clear', tool_call_id: 'c2' }),
+    ]);
+    assert.equal(model.totalCompactions, 1);
+    const sent = mock.requests.filter((r) => r.path === '/responses').at(-1).input;
+    assert.equal(sent[0].type, 'compaction');
+    assert.ok(sent.some((i) => i.type === 'function_call' && i.call_id === 'c1'));
+    assert.ok(sent.some((i) => i.type === 'function_call' && i.call_id === 'c2'));
+    assert.ok(sent.some((i) => i.type === 'function_call_output' && i.call_id === 'c1'));
+    assert.ok(sent.some((i) => i.type === 'function_call_output' && i.call_id === 'c2'));
+  });
 });
 
 test('invalid cliff-aware options throw cleanly without mutating state', () => {

@@ -30,6 +30,7 @@ from .policy import (
     estimate_input_tokens,
     normalize_pinned_invariants,
     render_pinned_ledger,
+    split_preflight_compaction,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +59,7 @@ __all__ = [
     "extract_compaction_text",
     "normalize_pinned_invariants",
     "render_pinned_ledger",
+    "split_preflight_compaction",
 ]
 
 if importlib.util.find_spec("langchain_core") is not None:

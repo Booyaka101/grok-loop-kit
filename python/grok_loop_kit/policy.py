@@ -327,6 +327,10 @@ def split_preflight_compaction(
             if not isinstance(prev, Mapping):
                 break
             prev_type = prev.get("type")
+            if prev_type == "function_call_output" and isinstance(prev.get("call_id"), str):
+                call_ids.add(prev["call_id"])
+                split_idx -= 1
+                continue
             if prev_type == "function_call":
                 cid = prev.get("call_id") or prev.get("id") or ""
                 if isinstance(cid, str) and cid in call_ids:

@@ -11,6 +11,7 @@ export {
   estimateInputTokens,
   normalizePinnedInvariants,
   renderPinnedLedger,
+  splitPreFlightCompaction,
 } from './policy.js';
 export type {
   CallOptions,

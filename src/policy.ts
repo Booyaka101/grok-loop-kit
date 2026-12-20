@@ -271,6 +271,11 @@ export function splitPreFlightCompaction(
     while (splitIdx > 0) {
       const prev = messages[splitIdx - 1];
       if (!prev || !('type' in prev)) break;
+      if (prev.type === 'function_call_output' && typeof prev.call_id === 'string') {
+        callIds.add(prev.call_id);
+        splitIdx -= 1;
+        continue;
+      }
       if (prev.type === 'function_call') {
         const cid =
           typeof prev.call_id === 'string'

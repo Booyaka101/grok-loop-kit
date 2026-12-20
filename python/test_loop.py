@@ -1134,6 +1134,59 @@ def test_async_and_langchain_cliff_aware_parity():
     print("OK: async and GrokLoopChatModel cliff-aware parity")
 
 
+def test_split_preflight_parallel_tool_calls_with_pending_count_1():
+    from grok_loop_kit import split_preflight_compaction
+
+    transcript = [
+        {"role": "user", "content": "u0"},
+        {"role": "assistant", "content": "a0"},
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "weather", "arguments": '{"city":"Tokyo"}'},
+        {"type": "function_call", "id": "fc_2", "call_id": "c2", "name": "weather", "arguments": '{"city":"Kyoto"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "18C sunny"},
+        {"type": "function_call_output", "call_id": "c2", "output": "20C clear"},
+    ]
+    head, tail = split_preflight_compaction(transcript, pending_count=1)
+    assert len(head) == 2
+    assert [item.get("call_id") or item.get("type") for item in tail] == [
+        "reasoning", "c1", "c2", "c1", "c2"
+    ]
+
+    # End-to-end GrokLoopChatModel head compaction preserves parallel tool call batch
+    with _with_langchain_stub() as (_SystemMessage, HumanMessage, AIMessage, ToolMessage):
+        import grok_loop_kit
+        GrokLoopChatModel = grok_loop_kit.GrokLoopChatModel
+
+        poster, state = make_mock_poster(token_estimate_usage=True, compaction_array=True)
+        model = GrokLoopChatModel(
+            cost_policy="cliff-aware",
+            cliff_tokens=4_000,
+            cliff_margin_tokens=400,
+            compact_every=50,
+            compact_at_tokens=50_000,
+            min_compacted_tokens=100,
+            poster=poster,
+        )
+        model.invoke([
+            HumanMessage("H" * 14_000),
+            AIMessage("A" * 2_000),
+            AIMessage("", tool_calls=[
+                {"id": "c1", "name": "weather", "args": {"city": "Tokyo"}},
+                {"id": "c2", "name": "weather", "args": {"city": "Kyoto"}},
+            ]),
+            ToolMessage("18C sunny", tool_call_id="c1"),
+            ToolMessage("20C clear", tool_call_id="c2"),
+        ])
+        assert model.total_compactions == 1
+        sent = state["bodies"][-1]["input"]
+        assert sent[0]["type"] == "compaction"
+        assert any(i.get("type") == "function_call" and i.get("call_id") == "c1" for i in sent)
+        assert any(i.get("type") == "function_call" and i.get("call_id") == "c2" for i in sent)
+        assert any(i.get("type") == "function_call_output" and i.get("call_id") == "c1" for i in sent)
+        assert any(i.get("type") == "function_call_output" and i.get("call_id") == "c2" for i in sent)
+    print("OK: parallel tool-call split preserves all call/output pairs")
+
+
 def test_invalid_cliff_aware_options():
     for kwargs in [
         {"cost_policy": "bogus"},
@@ -1185,6 +1238,7 @@ if __name__ == "__main__":
         test_cliff_aware_premature_skip_and_worthwhile_compaction,
         test_pinned_invariants_caps_survival_and_recall_warnings,
         test_async_and_langchain_cliff_aware_parity,
+        test_split_preflight_parallel_tool_calls_with_pending_count_1,
         test_invalid_cliff_aware_options,
     ]:
         fn()
