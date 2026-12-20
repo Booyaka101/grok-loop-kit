@@ -14,11 +14,39 @@ Docs:
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
+
+from .policy import (
+    DEFAULT_CLIFF_TOKENS,
+    DEFAULT_COMPACTION_OUTPUT_COST_MULTIPLIER,
+    DEFAULT_COST_POLICY,
+    DEFAULT_EXPECTED_REMAINING_TURNS,
+    DEFAULT_INITIAL_COMPACTION_RATIO,
+    DEFAULT_MAX_PINNED_INVARIANT_CHARS,
+    DEFAULT_MAX_PINNED_INVARIANTS,
+    DEFAULT_MIN_COMPACTED_TOKENS,
+    DEFAULT_RECALL_CHECK_MODE,
+    CompactionReason,
+    CompactionSkipEvent,
+    CostPolicy,
+    RecallCheckContext,
+    RecallCheckMode,
+    RecallWarningEvent,
+    ResolvedPolicyConfig,
+    apply_compaction_outcome,
+    check_post_compaction_reply_recall,
+    ensure_pinned_ledger,
+    estimate_input_tokens,
+    evaluate_post_turn_compaction,
+    normalize_pinned_invariants,
+    resolve_policy_config,
+    run_preflight_cliff_guard,
+)
 
 InputItem = Dict[str, Any]
 Tool = Dict[str, Any]
@@ -72,6 +100,8 @@ class CompactionEvent:
     droppedMessageCount: int
     atTurn: int
     compaction: Dict[str, Any]
+    reason: Optional[CompactionReason] = None
+    projectedInputTokens: Optional[int] = None
 
 
 @dataclass
@@ -170,6 +200,20 @@ class GrokLoopClient:
         *,
         compact_every: int = DEFAULT_COMPACT_EVERY,
         compact_at_tokens: int = DEFAULT_COMPACT_AT_TOKENS,
+        cost_policy: CostPolicy = DEFAULT_COST_POLICY,
+        cliff_tokens: int = DEFAULT_CLIFF_TOKENS,
+        cliff_margin_tokens: Optional[int] = None,
+        expected_remaining_turns: int = DEFAULT_EXPECTED_REMAINING_TURNS,
+        expected_total_turns: Optional[int] = None,
+        compaction_output_cost_multiplier: float = DEFAULT_COMPACTION_OUTPUT_COST_MULTIPLIER,
+        min_compacted_tokens: int = DEFAULT_MIN_COMPACTED_TOKENS,
+        on_compaction_skip: Optional[Callable[[CompactionSkipEvent], None]] = None,
+        pinned_invariants: Optional[Sequence[str]] = None,
+        max_pinned_invariants: int = DEFAULT_MAX_PINNED_INVARIANTS,
+        max_pinned_invariant_chars: int = DEFAULT_MAX_PINNED_INVARIANT_CHARS,
+        recall_check_mode: RecallCheckMode = DEFAULT_RECALL_CHECK_MODE,
+        recall_verifier: Optional[Callable[[RecallCheckContext], List[str]]] = None,
+        on_recall_warning: Optional[Callable[[RecallWarningEvent], None]] = None,
         model: str = DEFAULT_MODEL,
         base_url: str = DEFAULT_BASE_URL,
         instructions: Optional[str] = None,
@@ -191,6 +235,22 @@ class GrokLoopClient:
         self.api_key = api_key
         self.compact_every = compact_every
         self.compact_at_tokens = compact_at_tokens
+        self._policy: ResolvedPolicyConfig = resolve_policy_config(
+            cost_policy=cost_policy,
+            cliff_tokens=cliff_tokens,
+            cliff_margin_tokens=cliff_margin_tokens,
+            expected_remaining_turns=expected_remaining_turns,
+            expected_total_turns=expected_total_turns,
+            compaction_output_cost_multiplier=compaction_output_cost_multiplier,
+            min_compacted_tokens=min_compacted_tokens,
+            pinned_invariants=pinned_invariants,
+            max_pinned_invariants=max_pinned_invariants,
+            max_pinned_invariant_chars=max_pinned_invariant_chars,
+            recall_check_mode=recall_check_mode,
+        )
+        self.cost_policy: CostPolicy = self._policy.cost_policy
+        self.cliff_tokens: int = self._policy.cliff_tokens
+        self.cliff_margin_tokens: int = self._policy.cliff_margin_tokens
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.instructions = instructions
@@ -199,6 +259,9 @@ class GrokLoopClient:
         self.max_retries = max_retries
         self.retry_base_ms = retry_base_ms
         self.on_compact = on_compact
+        self.on_compaction_skip = on_compaction_skip
+        self.recall_verifier = recall_verifier
+        self.on_recall_warning = on_recall_warning
         self.extra_body = extra_body or {}
         self.reasoning_effort: Optional[ReasoningEffort] = validate_reasoning_effort(reasoning_effort)
         self._post_impl: Poster = poster or _default_post
@@ -210,8 +273,25 @@ class GrokLoopClient:
         self.accumulated_tokens = 0
         self.turns_since_compact = 0
         self.total_compactions = 0
+        self.skipped_compactions = 0
         self.estimated_tokens_saved = 0
         self._last_input_tokens = 0
+        self._observed_compaction_ratio = DEFAULT_INITIAL_COMPACTION_RATIO
+        self._pending_recall_check = False
+
+    @property
+    def pinned_invariants(self) -> List[str]:
+        return list(self._policy.pinned_invariants)
+
+    def set_pinned_invariants(self, invariants: Sequence[str]) -> None:
+        """Replace pinned invariants, enforcing strict item and character caps."""
+        self._policy.pinned_invariants = normalize_pinned_invariants(
+            invariants,
+            self._policy.max_pinned_invariants,
+            self._policy.max_pinned_invariant_chars,
+        )
+        if self.messages:
+            self.messages = ensure_pinned_ledger(self.messages, self._policy.pinned_invariants)
 
     def send_message(
         self,
@@ -224,7 +304,7 @@ class GrokLoopClient:
         """Send a user turn through the loop, auto-compacting when due."""
         validate_reasoning_effort(reasoning_effort)
         self.messages.append({"role": "user", "content": user_content})
-        return self._run_turn(tools, reasoning_effort=reasoning_effort, extra_body=extra_body)
+        return self._run_turn(1, tools, reasoning_effort=reasoning_effort, extra_body=extra_body)
 
     def send_tool_outputs(
         self,
@@ -240,7 +320,9 @@ class GrokLoopClient:
             self.messages.append(
                 {"type": "function_call_output", "call_id": o["call_id"], "output": o["output"]}
             )
-        return self._run_turn(tools, reasoning_effort=reasoning_effort, extra_body=extra_body)
+        return self._run_turn(
+            len(outputs), tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+        )
 
     def stream_message(
         self,
@@ -254,8 +336,7 @@ class GrokLoopClient:
         """Stream a user turn: deltas go to ``on_token``; returns the final completion."""
         validate_reasoning_effort(reasoning_effort)
         self.messages.append({"role": "user", "content": user_content})
-        self.turn_count += 1
-        self.turns_since_compact += 1
+        preflight_compacted = self._prepare_turn(1, tools)
 
         body = self._build_responses_body(
             self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
@@ -284,7 +365,7 @@ class GrokLoopClient:
             ],
             "usage": {},
         }
-        return self._finalize_turn(completion)
+        return self._finalize_turn(completion, preflight_compacted=preflight_compacted)
 
     def create_response(
         self,
@@ -314,12 +395,15 @@ class GrokLoopClient:
         self.accumulated_tokens = 0
         self.turns_since_compact = 0
         self.total_compactions = 0
+        self.skipped_compactions = 0
         self.estimated_tokens_saved = 0
         self._last_input_tokens = 0
+        self._observed_compaction_ratio = DEFAULT_INITIAL_COMPACTION_RATIO
+        self._pending_recall_check = False
 
     def get_state(self) -> Dict[str, Any]:
         """Snapshot the loop state for persistence (JSON-serializable)."""
-        return {
+        state: Dict[str, Any] = {
             "version": 1,
             "messages": self.messages,
             "turn_count": self.turn_count,
@@ -329,65 +413,143 @@ class GrokLoopClient:
             "estimated_tokens_saved": self.estimated_tokens_saved,
             "last_input_tokens": self._last_input_tokens,
         }
+        if self.skipped_compactions > 0:
+            state["skipped_compactions"] = self.skipped_compactions
+        if self._observed_compaction_ratio != DEFAULT_INITIAL_COMPACTION_RATIO:
+            state["observed_compaction_ratio"] = self._observed_compaction_ratio
+        if self._policy.pinned_invariants:
+            state["pinned_invariants"] = list(self._policy.pinned_invariants)
+        if self._pending_recall_check:
+            state["pending_recall_check"] = True
+        return state
 
     def load_state(self, state: Dict[str, Any]) -> None:
         """Restore loop state produced by ``get_state()``."""
         if state.get("version") != 1:
             raise ValueError(f"grok-loop-kit: unsupported state version {state.get('version')}")
+        if "pinned_invariants" in state:
+            self._policy.pinned_invariants = normalize_pinned_invariants(
+                state["pinned_invariants"],
+                self._policy.max_pinned_invariants,
+                self._policy.max_pinned_invariant_chars,
+            )
         self.messages = state.get("messages", [])
         self.turn_count = state.get("turn_count", 0)
         self.accumulated_tokens = state.get("accumulated_tokens", 0)
         self.turns_since_compact = state.get("turns_since_compact", 0)
         self.total_compactions = state.get("total_compactions", 0)
+        self.skipped_compactions = state.get("skipped_compactions", 0)
         self.estimated_tokens_saved = state.get("estimated_tokens_saved", 0)
         self._last_input_tokens = state.get("last_input_tokens", 0)
+        raw_ratio = state.get("observed_compaction_ratio")
+        if (
+            isinstance(raw_ratio, (int, float))
+            and not isinstance(raw_ratio, bool)
+            and math.isfinite(raw_ratio)
+            and 0 < raw_ratio <= 1
+        ):
+            self._observed_compaction_ratio = float(raw_ratio)
+        else:
+            self._observed_compaction_ratio = DEFAULT_INITIAL_COMPACTION_RATIO
+        self._pending_recall_check = bool(state.get("pending_recall_check", False))
 
     def compact(self) -> Dict[str, Any]:
         """Fold the current transcript into a compaction item."""
-        compaction = self._post_compact(self.messages)
-        usage = compaction.get("usage") or {}
-        dropped = usage.get("dropped_message_count", len(self.messages))
+        return self._compact_segment(self.messages, [], "manual")
 
-        # Per xAI docs: usage.input_tokens = pre-compaction conversation tokens,
-        # usage.output_tokens = compacted record size. Removed = input - output.
-        pre_tokens = usage.get("input_tokens", self._last_input_tokens)
-        compacted_record_tokens = usage.get("output_tokens", 0)
-        self.estimated_tokens_saved += max(0, pre_tokens - compacted_record_tokens)
-        # Reuse the compaction result the way the API expects: verbatim items.
-        self.messages = build_compacted_transcript(compaction)
-        self.accumulated_tokens = 0
+    # --- internal ---
+
+    def _prepare_turn(self, pending_count: int, tools: Optional[List[Tool]]) -> bool:
+        self.turn_count += 1
+        self.turns_since_compact += 1
+        if self._policy.pinned_invariants:
+            self.messages = ensure_pinned_ledger(self.messages, self._policy.pinned_invariants)
+
+        def _do_compact(
+            to_compact: List[InputItem], tail: List[InputItem], projected: int
+        ):
+            self._compact_segment(to_compact, tail, "cliff-preflight", projected)
+            return self.messages, self.accumulated_tokens
+
+        compacted, _ = run_preflight_cliff_guard(
+            policy=self._policy,
+            messages=self.messages,
+            pending_count=pending_count,
+            accumulated_tokens=self.accumulated_tokens,
+            observed_compaction_ratio=self._observed_compaction_ratio,
+            instructions=self.instructions,
+            tools=tools,
+            compact_segment=_do_compact,
+        )
+        return compacted
+
+    def _compact_segment(
+        self,
+        to_compact: List[InputItem],
+        tail: List[InputItem],
+        reason: CompactionReason,
+        projected_input_tokens: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        compaction = self._post_compact(to_compact)
+        fallback_pre = self._last_input_tokens if not tail else estimate_input_tokens(to_compact)
+        next_compactions = self.total_compactions + 1
+        outcome = apply_compaction_outcome(
+            compaction=compaction,
+            to_compact=to_compact,
+            tail=tail,
+            fallback_pre_tokens=fallback_pre,
+            observed_compaction_ratio=self._observed_compaction_ratio,
+            policy=self._policy,
+            at_turn=self.turn_count,
+            total_compactions=next_compactions,
+            build_transcript=build_compacted_transcript,
+        )
+
+        self.estimated_tokens_saved += outcome.tokens_saved
+        self._observed_compaction_ratio = outcome.observed_compaction_ratio
+        self.messages = outcome.messages
+        self.accumulated_tokens = (
+            outcome.compacted_record_tokens + estimate_input_tokens(tail) if tail else 0
+        )
         self.turns_since_compact = 0
-        self.total_compactions += 1
+        self.total_compactions = next_compactions
+
+        if self._policy.pinned_invariants:
+            self._pending_recall_check = True
+            if outcome.recall_warning and self.on_recall_warning:
+                self.on_recall_warning(outcome.recall_warning)
 
         if self.on_compact:
             self.on_compact(
                 CompactionEvent(
                     totalCompactions=self.total_compactions,
                     estimatedTokensSaved=self.estimated_tokens_saved,
-                    droppedMessageCount=dropped,
+                    droppedMessageCount=outcome.dropped_message_count,
                     atTurn=self.turn_count,
                     compaction=compaction,
+                    reason=reason,
+                    projectedInputTokens=projected_input_tokens,
                 )
             )
         return compaction
 
-    # --- internal ---
-
     def _run_turn(
         self,
+        pending_count: int,
         tools: Optional[List[Tool]],
         *,
         reasoning_effort: Optional[ReasoningEffort] = None,
         extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
-        self.turn_count += 1
-        self.turns_since_compact += 1
+        preflight_compacted = self._prepare_turn(pending_count, tools)
         completion = self._post_responses(
             self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
         )
-        return self._finalize_turn(completion)
+        return self._finalize_turn(completion, preflight_compacted=preflight_compacted)
 
-    def _finalize_turn(self, completion: Dict[str, Any]) -> CompletionWithMeta:
+    def _finalize_turn(
+        self, completion: Dict[str, Any], *, preflight_compacted: bool = False
+    ) -> CompletionWithMeta:
         """Shared post-completion bookkeeping: preserve output, tally tokens, compact."""
         # Preserve ALL output items verbatim (messages, reasoning, function_calls).
         output = completion.get("output")
@@ -403,11 +565,55 @@ class GrokLoopClient:
             self._last_input_tokens = int(in_tok)
             self.accumulated_tokens = int(in_tok) + int(usage.get("output_tokens", 0))
 
-        if (
-            self.turn_count % self.compact_every == 0
-            or self.accumulated_tokens > self.compact_at_tokens
-        ):
-            self.compact()
+        if self._pending_recall_check:
+            self._pending_recall_check = False
+            warning = check_post_compaction_reply_recall(
+                reply_text=extract_assistant_text(completion),
+                completion=completion,
+                invariants=self._policy.pinned_invariants,
+                mode=self._policy.recall_check_mode,
+                verifier=self.recall_verifier,
+                at_turn=self.turn_count,
+                total_compactions=self.total_compactions,
+            )
+            if warning and self.on_recall_warning:
+                self.on_recall_warning(warning)
+
+        current_tokens = (
+            estimate_input_tokens(self.messages, self.instructions)
+            if self._policy.cost_policy == "cliff-aware" and self.accumulated_tokens == 0
+            else self.accumulated_tokens
+        )
+        skip_same_turn = (
+            preflight_compacted
+            and self._policy.cost_policy == "cliff-aware"
+            and current_tokens < self._policy.cliff_threshold
+        )
+
+        if not skip_same_turn:
+            decision = evaluate_post_turn_compaction(
+                policy=self._policy,
+                turn_count=self.turn_count,
+                compact_every=self.compact_every,
+                compact_at_tokens=self.compact_at_tokens,
+                current_tokens=current_tokens,
+                observed_compaction_ratio=self._observed_compaction_ratio,
+            )
+            if decision.action == "compact":
+                self._compact_segment(self.messages, [], decision.reason or "schedule")
+            elif decision.action == "skip" and decision.skip_reason is not None:
+                self.skipped_compactions += 1
+                if self.on_compaction_skip:
+                    self.on_compaction_skip(
+                        CompactionSkipEvent(
+                            atTurn=self.turn_count,
+                            currentTokens=current_tokens,
+                            projectedRemainingSavings=decision.projected_remaining_savings,
+                            compactionCost=decision.compaction_cost,
+                            remainingTurns=decision.remaining_turns,
+                            reason=decision.skip_reason,
+                        )
+                    )
 
         return CompletionWithMeta(
             raw=completion,
@@ -426,7 +632,7 @@ class GrokLoopClient:
         reasoning_effort: Optional[ReasoningEffort] = None,
         extra_body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"model": self.model, "input": input_items}
+        body: Dict[str, Any] = {"model": self.model, "input": list(input_items)}
         if self.instructions:
             body["instructions"] = self.instructions
         if tools:
@@ -456,7 +662,7 @@ class GrokLoopClient:
         return self._post("/responses", body)
 
     def _post_compact(self, input_items: List[InputItem]) -> Dict[str, Any]:
-        return self._post("/responses/compact", {"model": self.model, "input": input_items})
+        return self._post("/responses/compact", {"model": self.model, "input": list(input_items)})
 
     def _post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         attempt = 0

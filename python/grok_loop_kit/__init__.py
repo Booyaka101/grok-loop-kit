@@ -16,6 +16,22 @@ from .client import (
     extract_assistant_text,
     extract_compaction_text,
 )
+from .policy import (
+    PINNED_LEDGER_HEADER,
+    CompactionReason,
+    CompactionSkipEvent,
+    CompactionSkipReason,
+    CostPolicy,
+    RecallCheckContext,
+    RecallCheckMode,
+    RecallWarningEvent,
+    RecallWarningSource,
+    ensure_pinned_ledger,
+    estimate_input_tokens,
+    normalize_pinned_invariants,
+    render_pinned_ledger,
+    split_preflight_compaction,
+)
 
 if TYPE_CHECKING:
     from .langchain import GrokLoopChatModel
@@ -25,11 +41,25 @@ __all__ = [
     "AsyncGrokLoopClient",
     "CompletionWithMeta",
     "CompactionEvent",
+    "CompactionReason",
+    "CompactionSkipEvent",
+    "CompactionSkipReason",
+    "CostPolicy",
     "GrokLoopKitMeta",
+    "PINNED_LEDGER_HEADER",
     "ReasoningEffort",
+    "RecallCheckContext",
+    "RecallCheckMode",
+    "RecallWarningEvent",
+    "RecallWarningSource",
     "build_compacted_transcript",
+    "ensure_pinned_ledger",
+    "estimate_input_tokens",
     "extract_assistant_text",
     "extract_compaction_text",
+    "normalize_pinned_invariants",
+    "render_pinned_ledger",
+    "split_preflight_compaction",
 ]
 
 if importlib.util.find_spec("langchain_core") is not None:
@@ -44,4 +74,4 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"

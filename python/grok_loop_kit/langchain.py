@@ -10,8 +10,8 @@ returned ``AIMessage``.
 
 from __future__ import annotations
 
+import asyncio
 import json
-import math
 import os
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -56,6 +56,32 @@ from .client import (
     build_compacted_transcript,
     extract_assistant_text,
     validate_reasoning_effort,
+)
+from .policy import (
+    DEFAULT_CLIFF_TOKENS,
+    DEFAULT_COMPACTION_OUTPUT_COST_MULTIPLIER,
+    DEFAULT_COST_POLICY,
+    DEFAULT_EXPECTED_REMAINING_TURNS,
+    DEFAULT_INITIAL_COMPACTION_RATIO,
+    DEFAULT_MAX_PINNED_INVARIANT_CHARS,
+    DEFAULT_MAX_PINNED_INVARIANTS,
+    DEFAULT_MIN_COMPACTED_TOKENS,
+    DEFAULT_RECALL_CHECK_MODE,
+    CompactionReason,
+    CompactionSkipEvent,
+    CostPolicy,
+    RecallCheckContext,
+    RecallCheckMode,
+    RecallWarningEvent,
+    ResolvedPolicyConfig,
+    apply_compaction_outcome,
+    check_post_compaction_reply_recall,
+    ensure_pinned_ledger,
+    estimate_input_tokens,
+    evaluate_post_turn_compaction,
+    evaluate_preflight_compaction,
+    resolve_policy_config,
+    split_preflight_compaction,
 )
 
 if TYPE_CHECKING:
@@ -171,10 +197,6 @@ def _maybe_xai_tool(tool: Any) -> Tool:
     return _to_xai_tool(tool)
 
 
-def _estimate_tokens(input_items: List[InputItem]) -> int:
-    return math.ceil(len(json.dumps(input_items)) / 4)
-
-
 def _safe_json(raw: Any) -> Dict[str, Any]:
     if isinstance(raw, Mapping):
         return dict(raw)
@@ -197,6 +219,26 @@ class GrokLoopChatModel(BaseChatModel):
     model: str = DEFAULT_MODEL
     compact_every: int = DEFAULT_COMPACT_EVERY
     compact_at_tokens: int = DEFAULT_COMPACT_AT_TOKENS
+    cost_policy: CostPolicy = DEFAULT_COST_POLICY
+    cliff_tokens: int = DEFAULT_CLIFF_TOKENS
+    cliff_margin_tokens: Optional[int] = None
+    expected_remaining_turns: int = DEFAULT_EXPECTED_REMAINING_TURNS
+    expected_total_turns: Optional[int] = None
+    compaction_output_cost_multiplier: float = DEFAULT_COMPACTION_OUTPUT_COST_MULTIPLIER
+    min_compacted_tokens: int = DEFAULT_MIN_COMPACTED_TOKENS
+    on_compaction_skip: Optional[Callable[[CompactionSkipEvent], None]] = Field(
+        default=None, exclude=True
+    )
+    pinned_invariants: Optional[List[str]] = None
+    max_pinned_invariants: int = DEFAULT_MAX_PINNED_INVARIANTS
+    max_pinned_invariant_chars: int = DEFAULT_MAX_PINNED_INVARIANT_CHARS
+    recall_check_mode: RecallCheckMode = DEFAULT_RECALL_CHECK_MODE
+    recall_verifier: Optional[Callable[[RecallCheckContext], List[str]]] = Field(
+        default=None, exclude=True
+    )
+    on_recall_warning: Optional[Callable[[RecallWarningEvent], None]] = Field(
+        default=None, exclude=True
+    )
     base_url: str = DEFAULT_BASE_URL
     reasoning_effort: Optional[ReasoningEffort] = None
     instructions: Optional[str] = None
@@ -210,11 +252,14 @@ class GrokLoopChatModel(BaseChatModel):
     stream_poster: Optional[Callable[..., Any]] = Field(default=None, exclude=True)
 
     total_compactions: int = Field(default=0, exclude=True)
+    skipped_compactions: int = Field(default=0, exclude=True)
     estimated_tokens_saved: int = Field(default=0, exclude=True)
     last_meta: Optional[GrokLoopKitMeta] = Field(default=None, exclude=True)
 
     _gen_count: int = PrivateAttr(default=0)
     _turns_since_compact: int = PrivateAttr(default=0)
+    _observed_compaction_ratio: float = PrivateAttr(default=DEFAULT_INITIAL_COMPACTION_RATIO)
+    _policy: Optional[ResolvedPolicyConfig] = PrivateAttr(default=None)
     _engine: Optional[GrokLoopClient] = PrivateAttr(default=None)
     _async_engine: Optional[AsyncGrokLoopClient] = PrivateAttr(default=None)
 
@@ -227,11 +272,38 @@ class GrokLoopChatModel(BaseChatModel):
         self._init_engines()
 
     def _init_engines(self) -> None:
+        self._policy = resolve_policy_config(
+            cost_policy=self.cost_policy,
+            cliff_tokens=self.cliff_tokens,
+            cliff_margin_tokens=self.cliff_margin_tokens,
+            expected_remaining_turns=self.expected_remaining_turns,
+            expected_total_turns=self.expected_total_turns,
+            compaction_output_cost_multiplier=self.compaction_output_cost_multiplier,
+            min_compacted_tokens=self.min_compacted_tokens,
+            pinned_invariants=self.pinned_invariants,
+            max_pinned_invariants=self.max_pinned_invariants,
+            max_pinned_invariant_chars=self.max_pinned_invariant_chars,
+            recall_check_mode=self.recall_check_mode,
+        )
         resolved_key = _resolve_api_key(self.api_key)
         sync_client = GrokLoopClient(
             resolved_key,
             compact_every=self.compact_every,
             compact_at_tokens=self.compact_at_tokens,
+            cost_policy=self.cost_policy,
+            cliff_tokens=self.cliff_tokens,
+            cliff_margin_tokens=self.cliff_margin_tokens,
+            expected_remaining_turns=self.expected_remaining_turns,
+            expected_total_turns=self.expected_total_turns,
+            compaction_output_cost_multiplier=self.compaction_output_cost_multiplier,
+            min_compacted_tokens=self.min_compacted_tokens,
+            on_compaction_skip=self.on_compaction_skip,
+            pinned_invariants=self.pinned_invariants,
+            max_pinned_invariants=self.max_pinned_invariants,
+            max_pinned_invariant_chars=self.max_pinned_invariant_chars,
+            recall_check_mode=self.recall_check_mode,
+            recall_verifier=self.recall_verifier,
+            on_recall_warning=self.on_recall_warning,
             model=self.model,
             base_url=self.base_url,
             instructions=self.instructions,
@@ -256,6 +328,13 @@ class GrokLoopChatModel(BaseChatModel):
         return self._engine
 
     @property
+    def _resolved_policy(self) -> ResolvedPolicyConfig:
+        if self._policy is None:
+            self._init_engines()
+        assert self._policy is not None
+        return self._policy
+
+    @property
     def _llm_type(self) -> str:
         return "grok-loop-kit"
 
@@ -266,6 +345,7 @@ class GrokLoopChatModel(BaseChatModel):
             "base_url": self.base_url,
             "compact_every": self.compact_every,
             "compact_at_tokens": self.compact_at_tokens,
+            "cost_policy": self.cost_policy,
             "reasoning_effort": self.reasoning_effort,
         }
 
@@ -291,7 +371,7 @@ class GrokLoopChatModel(BaseChatModel):
         self, messages: List[BaseMessage], kwargs: Dict[str, Any]
     ) -> Tuple[
         List[InputItem],
-        Optional[Tuple[List[InputItem], List[InputItem]]],
+        Optional[Tuple[List[InputItem], List[InputItem], CompactionReason, Optional[int], bool]],
         Optional[List[Tool]],
         Optional[ReasoningEffort],
         Optional[Dict[str, Any]],
@@ -304,49 +384,156 @@ class GrokLoopChatModel(BaseChatModel):
 
         self._gen_count += 1
         self._turns_since_compact += 1
-        input_items = [item for msg in messages for item in _message_to_input(msg)]
-
-        compact_parts: Optional[Tuple[List[InputItem], List[InputItem]]] = None
-        over_budget = _estimate_tokens(input_items) > self.compact_at_tokens
-        on_schedule = self._gen_count % self.compact_every == 0
-        if len(input_items) > 1 and (on_schedule or over_budget):
-            compact_parts = (input_items[:-1], input_items[-1:])
-
+        policy = self._resolved_policy
         raw_tools = kwargs.get("tools")
         tools = [_maybe_xai_tool(t) for t in raw_tools] if raw_tools else None
+
+        input_items = [item for msg in messages for item in _message_to_input(msg)]
+        if policy.pinned_invariants:
+            input_items = ensure_pinned_ledger(input_items, policy.pinned_invariants)
+
+        compact_plan: Optional[
+            Tuple[List[InputItem], List[InputItem], CompactionReason, Optional[int], bool]
+        ] = None
+
+        if policy.cost_policy == "cliff-aware":
+            pre = evaluate_preflight_compaction(
+                policy=policy,
+                messages=input_items,
+                pending_count=1,
+                accumulated_tokens=0,
+                observed_compaction_ratio=self._observed_compaction_ratio,
+                instructions=self.instructions,
+                tools=tools,
+            )
+            if pre.should_compact:
+                if pre.mode == "head":
+                    compact_plan = (
+                        pre.head,
+                        pre.tail,
+                        "cliff-preflight",
+                        pre.projected_input_tokens,
+                        True,
+                    )
+                else:
+                    compact_plan = (
+                        input_items,
+                        [],
+                        "cliff-preflight",
+                        pre.projected_input_tokens,
+                        False,
+                    )
+            elif len(input_items) > 1:
+                current_tokens = estimate_input_tokens(input_items, self.instructions, tools)
+                decision = evaluate_post_turn_compaction(
+                    policy=policy,
+                    turn_count=self._gen_count,
+                    compact_every=self.compact_every,
+                    compact_at_tokens=self.compact_at_tokens,
+                    current_tokens=current_tokens,
+                    observed_compaction_ratio=self._observed_compaction_ratio,
+                )
+                if decision.action == "compact":
+                    head, tail = split_preflight_compaction(input_items, 1)
+                    if head:
+                        compact_plan = (head, tail, decision.reason or "schedule", None, False)
+                elif decision.action == "skip" and decision.skip_reason is not None:
+                    self.skipped_compactions += 1
+                    if self.on_compaction_skip:
+                        self.on_compaction_skip(
+                            CompactionSkipEvent(
+                                atTurn=self._gen_count,
+                                currentTokens=current_tokens,
+                                projectedRemainingSavings=decision.projected_remaining_savings,
+                                compactionCost=decision.compaction_cost,
+                                remainingTurns=decision.remaining_turns,
+                                reason=decision.skip_reason,
+                            )
+                        )
+        else:
+            over_budget = estimate_input_tokens(input_items) > self.compact_at_tokens
+            on_schedule = self._gen_count % self.compact_every == 0
+            if len(input_items) > 1 and (on_schedule or over_budget):
+                reason: CompactionReason = "budget" if (over_budget and not on_schedule) else "schedule"
+                compact_plan = (input_items[:-1], input_items[-1:], reason, None, False)
+
         extra_body: Dict[str, Any] = dict(kwargs.get("extra_body") or {})
         if kwargs.get("tool_choice") is not None:
             extra_body["tool_choice"] = kwargs["tool_choice"]
 
-        return input_items, compact_parts, tools, validated_effort, (extra_body or None)
+        return input_items, compact_plan, tools, validated_effort, (extra_body or None)
 
     def _apply_compaction(
-        self, compaction: Dict[str, Any], head: List[InputItem], tail: List[InputItem]
+        self,
+        compaction: Dict[str, Any],
+        to_compact: List[InputItem],
+        tail: List[InputItem],
+        reason: CompactionReason = "schedule",
+        projected_input_tokens: Optional[int] = None,
     ) -> List[InputItem]:
-        usage = compaction.get("usage") or {}
-        pre_tokens = usage.get("input_tokens")
-        if not isinstance(pre_tokens, (int, float)):
-            pre_tokens = _estimate_tokens(head)
-        record_tokens = usage.get("output_tokens") or 0
-        self.estimated_tokens_saved += max(0, int(pre_tokens) - int(record_tokens))
-        self.total_compactions += 1
+        policy = self._resolved_policy
+        next_compactions = self.total_compactions + 1
+        outcome = apply_compaction_outcome(
+            compaction=compaction,
+            to_compact=to_compact,
+            tail=tail,
+            fallback_pre_tokens=estimate_input_tokens(to_compact),
+            observed_compaction_ratio=self._observed_compaction_ratio,
+            policy=policy,
+            at_turn=self._gen_count,
+            total_compactions=next_compactions,
+            build_transcript=build_compacted_transcript,
+        )
+        self.estimated_tokens_saved += outcome.tokens_saved
+        self._observed_compaction_ratio = outcome.observed_compaction_ratio
+        self.total_compactions = next_compactions
         self._turns_since_compact = 0
+        if outcome.recall_warning and self.on_recall_warning:
+            self.on_recall_warning(outcome.recall_warning)
 
         if self.on_compact:
-            dropped = usage.get("dropped_message_count", len(head))
             self.on_compact(
                 CompactionEvent(
                     totalCompactions=self.total_compactions,
                     estimatedTokensSaved=self.estimated_tokens_saved,
-                    droppedMessageCount=dropped,
+                    droppedMessageCount=outcome.dropped_message_count,
                     atTurn=self._gen_count,
                     compaction=compaction,
+                    reason=reason,
+                    projectedInputTokens=projected_input_tokens,
                 )
             )
-        return [*build_compacted_transcript(compaction), *tail]
+        return outcome.messages
 
-    def _build_chat_result(self, completion: Dict[str, Any]) -> ChatResult:
+    def _preflight_fallback_tokens(
+        self,
+        check_fallback: bool,
+        input_items: List[InputItem],
+        tools: Optional[List[Tool]],
+    ) -> Optional[int]:
+        if not check_fallback:
+            return None
+        projected = estimate_input_tokens(input_items, self.instructions, tools)
+        return projected if projected >= self._resolved_policy.cliff_threshold else None
+
+    def _build_chat_result(
+        self, completion: Dict[str, Any], *, compacted_this_turn: bool = False
+    ) -> ChatResult:
         text = extract_assistant_text(completion)
+        policy = self._resolved_policy
+        if compacted_this_turn and policy.pinned_invariants:
+            warning = check_post_compaction_reply_recall(
+                reply_text=text,
+                completion=completion,
+                invariants=policy.pinned_invariants,
+                mode=policy.recall_check_mode,
+                verifier=self.recall_verifier,
+                at_turn=self._gen_count,
+                total_compactions=self.total_compactions,
+            )
+            if warning and self.on_recall_warning:
+                self.on_recall_warning(warning)
+
         reasoning_items = [
             dict(item)
             for item in (completion.get("output") or [])
@@ -410,15 +597,22 @@ class GrokLoopChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         del stop  # Reasoning models on xAI Responses API reject/ignore stop sequences.
-        input_items, compact_parts, tools, effort, extra_body = self._prepare_turn(messages, kwargs)
-        if compact_parts is not None:
-            compaction = self.engine.compact_input(compact_parts[0])
-            input_items = self._apply_compaction(compaction, *compact_parts)
+        input_items, compact_plan, tools, effort, extra_body = self._prepare_turn(messages, kwargs)
+        if compact_plan is not None:
+            to_compact, tail, reason, projected, check_fallback = compact_plan
+            compaction = self.engine.compact_input(to_compact)
+            input_items = self._apply_compaction(compaction, to_compact, tail, reason, projected)
+            fallback_tok = self._preflight_fallback_tokens(check_fallback, input_items, tools)
+            if fallback_tok is not None:
+                compaction = self.engine.compact_input(input_items)
+                input_items = self._apply_compaction(
+                    compaction, input_items, [], "cliff-preflight", fallback_tok
+                )
 
         completion = self.engine.create_response(
             input_items, tools=tools, reasoning_effort=effort, extra_body=extra_body
         )
-        return self._build_chat_result(completion)
+        return self._build_chat_result(completion, compacted_this_turn=compact_plan is not None)
 
     async def _agenerate(
         self,
@@ -427,14 +621,5 @@ class GrokLoopChatModel(BaseChatModel):
         run_manager: Optional[AsyncCallbackManagerForLLMRun] = None,
         **kwargs: Any,
     ) -> ChatResult:
-        del stop
-        assert self._async_engine is not None
-        input_items, compact_parts, tools, effort, extra_body = self._prepare_turn(messages, kwargs)
-        if compact_parts is not None:
-            compaction = await self._async_engine.compact_input(compact_parts[0])
-            input_items = self._apply_compaction(compaction, *compact_parts)
-
-        completion = await self._async_engine.create_response(
-            input_items, tools=tools, reasoning_effort=effort, extra_body=extra_body
-        )
-        return self._build_chat_result(completion)
+        del run_manager
+        return await asyncio.to_thread(self._generate, messages, stop, None, **kwargs)

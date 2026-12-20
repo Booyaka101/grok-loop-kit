@@ -45,6 +45,8 @@ pip install "grok-loop-kit[langchain]"   # installs langchain-core>=0.3
 | | Node | Python |
 |---|---|---|
 | Auto-compaction (turns + token budget) | ✅ | ✅ |
+| Cliff-aware compaction + pre-flight oversize guard | ✅ | ✅ |
+| Capped pinned-invariant ledger + recall warning hook | ✅ | ✅ |
 | Verbatim `encrypted_content` reuse | ✅ | ✅ |
 | Tool-calling loop (`sendToolOutputs`) | ✅ | ✅ |
 | Streaming (SSE) | ✅ | ✅ |
@@ -101,6 +103,41 @@ very short messages the record can cost more than the messages it replaced, so k
 `compactAtTokens` at a realistic size (thousands, not hundreds). Measured on a live
 20-turn run with padded context: **22% fewer cumulative input tokens vs a
 never-compacting control, with identical recall** (see `scripts/hardtest-live.mjs`).
+
+### Cliff-aware compaction (`costPolicy: 'cliff-aware'`)
+
+Grok 4.7 doubles both input and output token rates at `200k` prompt tokens (`$2/$6` under `200k` vs `$4/$12` at `>= 200k`). The default `costPolicy: 'fixed'` preserves the legacy cadence/budget behavior. Opt into `costPolicy: 'cliff-aware'` to add two cost guards:
+
+1. **Pre-flight oversize guard**: estimates the next request's input size (including pending user messages or huge tool outputs) before calling `POST /v1/responses`. When projected tokens reach `cliffTokens - cliffMarginTokens` (default `200000 - 16000 = 184000`), it compacts prior history first (keeping active `function_call` / `function_call_output` pairs intact), or folds the entire transcript if a single tool output alone would cross the cliff.
+2. **Premature-compaction skip**: on schedule/budget boundaries below the cliff, compares projected remaining input savings (`(currentTokens - estimatedRecordTokens) * remainingTurns`) against compaction cost (`currentTokens + estimatedRecordTokens * compactionOutputCostMultiplier`). If compacting costs more than it saves (short transcripts or near end of session), it skips compaction and fires `onCompactionSkip`.
+
+```ts
+const client = new GrokLoopClient(process.env.XAI_API_KEY!, {
+  costPolicy: 'cliff-aware',
+  cliffTokens: 200_000,            // default
+  cliffMarginTokens: 16_000,       // default min(16000, floor(cliffTokens * 0.1))
+  expectedRemainingTurns: 4,       // default (or set expectedTotalTurns)
+  onCompactionSkip: (e) => console.log(`skipped at turn ${e.atTurn}: ${e.reason}`),
+});
+```
+
+### Pinned-invariant ledger & recall check
+
+Pass `pinnedInvariants` to preserve critical rules or canary markers across compaction boundaries in a dedicated plaintext system message placed right after any verbatim `compaction` item (never modifying `encrypted_content`). Strict caps (`maxPinnedInvariants`, default `16`; `maxPinnedInvariantChars`, default `2000`, hard max `16000`) prevent context bloat.
+
+```ts
+const client = new GrokLoopClient(process.env.XAI_API_KEY!, {
+  pinnedInvariants: ['CANARY: ORBIT-42', 'Never drop production tables'],
+  recallCheckMode: 'auto', // 'auto' | 'reply' | 'off'
+  onRecallWarning: (w) => console.warn(w.source, w.missingInvariants, w.remediatedByLedger),
+});
+```
+
+- `'auto'` (default): checks plaintext compaction outputs for dropped invariants (reporting `remediatedByLedger: true` when the ledger restores them) and runs a custom `recallVerifier` on the first reply after compaction if supplied.
+- `'reply'`: additionally verifies that the first assistant reply after compaction contains every pinned invariant.
+- `'off'`: disables recall warnings.
+
+Both `costPolicy: 'cliff-aware'` and `pinnedInvariants` work identically in Python (`GrokLoopClient`, `AsyncGrokLoopClient`, and `GrokLoopChatModel`) and the Node `GrokLoopChatModel` adapter.
 
 ### Correct compaction reuse (the important bit)
 
@@ -230,6 +267,9 @@ client = GrokLoopClient(
     api_key,
     compact_every=8,
     compact_at_tokens=8000,
+    cost_policy="cliff-aware",  # or "fixed" (default)
+    cliff_tokens=200_000,
+    pinned_invariants=["Never drop production tables"],
     model="grok-4.7",
     reasoning_effort="medium",  # "low" | "medium" | "high" | "xhigh"
 )

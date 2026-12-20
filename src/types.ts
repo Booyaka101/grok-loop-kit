@@ -9,6 +9,30 @@
 /** Reasoning effort level supported by Grok 4.7 on the Responses API. */
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
 
+/** Compaction cost policy mode. `'fixed'` preserves legacy turn/budget behavior. */
+export type CostPolicy = 'fixed' | 'cliff-aware';
+
+/** Why a compaction was triggered. */
+export type CompactionReason =
+  | 'schedule'
+  | 'budget'
+  | 'cliff-preflight'
+  | 'cliff-postturn'
+  | 'manual';
+
+/** Why a candidate compaction was skipped under `'cliff-aware'` mode. */
+export type CompactionSkipReason = 'insufficient-savings' | 'no-remaining-turns';
+
+/** Post-compaction recall verification mode for `pinnedInvariants`. */
+export type RecallCheckMode = 'auto' | 'reply' | 'off';
+
+/** Source of a post-compaction recall warning. */
+export type RecallWarningSource =
+  | 'compaction-output'
+  | 'transcript-ledger'
+  | 'post-compaction-reply'
+  | 'custom';
+
 /** Reasoning configuration sent on POST /v1/responses requests. */
 export interface ReasoningConfig {
   effort?: ReasoningEffort;
@@ -135,6 +159,39 @@ export interface CompactionEvent {
   atTurn: number;
   /** The raw compaction reply. */
   compaction: RawCompaction;
+  /** Trigger reason for this compaction. */
+  reason?: CompactionReason;
+  /** Projected next-request input tokens when triggered by pre-flight cliff guard. */
+  projectedInputTokens?: number;
+}
+
+/** Details passed to `onCompactionSkip` when cliff-aware mode skips a premature compaction. */
+export interface CompactionSkipEvent {
+  atTurn: number;
+  currentTokens: number;
+  projectedRemainingSavings: number;
+  compactionCost: number;
+  remainingTurns: number;
+  reason: CompactionSkipReason;
+}
+
+/** Context passed to a custom `recallVerifier` on the first reply after compaction. */
+export interface RecallCheckContext {
+  replyText: string;
+  completion: RawCompletion;
+  pinnedInvariants: readonly string[];
+  atTurn: number;
+  totalCompactions: number;
+}
+
+/** Details passed to `onRecallWarning` when a pinned invariant fails a recall check. */
+export interface RecallWarningEvent {
+  atTurn: number;
+  totalCompactions: number;
+  missingInvariants: string[];
+  source: RecallWarningSource;
+  /** True when the compactor dropped plaintext invariants but the pinned ledger re-injected them. */
+  remediatedByLedger: boolean;
 }
 
 /** A Responses API completion with grok-loop-kit bookkeeping attached. */
@@ -155,6 +212,10 @@ export interface GrokLoopState {
   totalCompactions: number;
   estimatedTokensSaved: number;
   lastInputTokens: number;
+  skippedCompactions?: number;
+  observedCompactionRatio?: number;
+  pinnedInvariants?: string[];
+  pendingRecallCheck?: boolean;
 }
 
 /** Per-call options for send/stream methods. */
@@ -177,6 +238,49 @@ export interface GrokLoopOptions {
   compactEvery?: number;
   /** Compact once accumulated tokens exceed this. Default 8000. */
   compactAtTokens?: number;
+  /**
+   * Compaction policy: `'fixed'` (default, legacy cadence + budget) or
+   * `'cliff-aware'` (pre-flight 200k cliff guard + skip premature compactions).
+   */
+  costPolicy?: CostPolicy;
+  /** Input-token pricing cliff threshold for `'cliff-aware'` mode. Default 200000. */
+  cliffTokens?: number;
+  /**
+   * Safety headroom below `cliffTokens` where pre-flight compaction triggers.
+   * Defaults to `min(16000, floor(cliffTokens * 0.1))`.
+   */
+  cliffMarginTokens?: number;
+  /**
+   * Expected remaining turns after the current turn when estimating compaction
+   * break-even in `'cliff-aware'` mode. Default 4. Overridden by `expectedTotalTurns`.
+   */
+  expectedRemainingTurns?: number;
+  /** Optional total planned turns; if set, remaining turns = max(0, expectedTotalTurns - turnCount). */
+  expectedTotalTurns?: number;
+  /**
+   * Ratio of compaction output token price to input token price (Grok 4.7 is $6/$2 = 3).
+   * Default 3.
+   */
+  compactionOutputCostMultiplier?: number;
+  /** Minimum estimated token size of a compacted record for break-even math. Default 400. */
+  minCompactedTokens?: number;
+  /** Called synchronously when `'cliff-aware'` mode skips a premature compaction. */
+  onCompactionSkip?: (event: CompactionSkipEvent) => void;
+  /**
+   * Optional capped plaintext invariants preserved verbatim across compaction
+   * boundaries in a dedicated ledger message.
+   */
+  pinnedInvariants?: string[];
+  /** Strict maximum number of pinned invariants. Default 16 (max 128). */
+  maxPinnedInvariants?: number;
+  /** Strict maximum total characters across pinned invariants. Default 2000 (max 16000). */
+  maxPinnedInvariantChars?: number;
+  /** Post-compaction recall check mode: `'auto'` (default), `'reply'`, or `'off'`. */
+  recallCheckMode?: RecallCheckMode;
+  /** Optional custom verifier returning missing invariants on the first reply after compaction. */
+  recallVerifier?: (ctx: RecallCheckContext) => string[];
+  /** Called synchronously when a post-compaction recall check detects missing invariants. */
+  onRecallWarning?: (event: RecallWarningEvent) => void;
   /** Model id. Default 'grok-4.7'. */
   model?: string;
   /** API base URL. Default 'https://api.x.ai/v1'. */

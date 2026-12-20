@@ -18,7 +18,21 @@ import {
   extractAssistantText,
   resolveReasoningEffort,
 } from './client.js';
+import {
+  POLICY_DEFAULTS,
+  applyCompactionOutcome,
+  checkPostCompactionReplyRecall,
+  ensurePinnedLedger,
+  estimateInputTokens,
+  evaluatePostTurnCompaction,
+  resolvePolicyConfig,
+  runPreFlightCliffGuard,
+  splitPreFlightCompaction,
+  type ResolvedPolicyConfig,
+} from './policy.js';
 import type {
+  CompactionReason,
+  CostPolicy,
   GrokLoopKitMeta,
   GrokLoopOptions,
   ReasoningConfig,
@@ -64,9 +78,12 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
   readonly engine: GrokLoopClient;
   readonly compactEvery: number;
   readonly compactAtTokens: number;
+  readonly costPolicy: CostPolicy;
 
   /** Compactions performed across generations of this model instance. */
   totalCompactions = 0;
+  /** Premature compactions skipped under `'cliff-aware'` mode. */
+  skippedCompactions = 0;
   /** Cumulative estimate of context tokens removed by compaction. */
   estimatedTokensSaved = 0;
   /** Bookkeeping from the most recent generation. */
@@ -74,7 +91,13 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
 
   private genCount = 0;
   private turnsSinceCompact = 0;
+  private observedCompactionRatio: number = POLICY_DEFAULTS.initialCompactionRatio;
+  private readonly policy: ResolvedPolicyConfig;
+  private readonly instructions?: string;
   private readonly onCompact?: GrokLoopOptions['onCompact'];
+  private readonly onCompactionSkip?: GrokLoopOptions['onCompactionSkip'];
+  private readonly recallVerifier?: GrokLoopOptions['recallVerifier'];
+  private readonly onRecallWarning?: GrokLoopOptions['onRecallWarning'];
   private boundTools?: Tool[];
 
   constructor(fields: GrokLoopChatModelFields = {}) {
@@ -90,6 +113,9 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
       fields.reasoning?.effort ??
       fields.reasoningEffort;
 
+    this.policy = resolvePolicyConfig(grokOpts);
+    this.costPolicy = this.policy.costPolicy;
+    this.instructions = grokOpts.instructions;
     this.engine = new GrokLoopClient(apiKey || 'grok-loop-kit-placeholder', {
       ...grokOpts,
       baseUrl,
@@ -100,6 +126,9 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     this.compactEvery = grokOpts.compactEvery ?? 8;
     this.compactAtTokens = grokOpts.compactAtTokens ?? 8000;
     this.onCompact = grokOpts.onCompact;
+    this.onCompactionSkip = grokOpts.onCompactionSkip;
+    this.recallVerifier = grokOpts.recallVerifier;
+    this.onRecallWarning = grokOpts.onRecallWarning;
   }
 
   override _llmType(): string {
@@ -117,6 +146,48 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     return this.withConfig(kwargs ?? {});
   }
 
+  private async runCompaction(
+    toCompact: ResponsesInputItem[],
+    tail: ResponsesInputItem[],
+    reason: CompactionReason,
+    signal?: AbortSignal,
+    projectedInputTokens?: number,
+  ): Promise<{ messages: ResponsesInputItem[]; accumulatedTokens: number }> {
+    const compaction = await this.engine.compactInput(toCompact, { signal });
+    const nextCompactions = this.totalCompactions + 1;
+    const outcome = applyCompactionOutcome({
+      compaction,
+      toCompact,
+      tail,
+      fallbackPreTokens: estimateInputTokens(toCompact),
+      observedCompactionRatio: this.observedCompactionRatio,
+      policy: this.policy,
+      atTurn: this.genCount,
+      totalCompactions: nextCompactions,
+      buildTranscript: buildCompactedTranscript,
+    });
+
+    this.estimatedTokensSaved += outcome.tokensSaved;
+    this.observedCompactionRatio = outcome.observedCompactionRatio;
+    this.totalCompactions = nextCompactions;
+    this.turnsSinceCompact = 0;
+    if (outcome.recallWarning) this.onRecallWarning?.(outcome.recallWarning);
+
+    this.onCompact?.({
+      totalCompactions: this.totalCompactions,
+      estimatedTokensSaved: this.estimatedTokensSaved,
+      droppedMessageCount: outcome.droppedMessageCount,
+      atTurn: this.genCount,
+      compaction,
+      reason,
+      ...(projectedInputTokens !== undefined ? { projectedInputTokens } : {}),
+    });
+    const accumulatedTokens = tail.length
+      ? outcome.compactedRecordTokens + estimateInputTokens(tail)
+      : outcome.compactedRecordTokens;
+    return { messages: outcome.messages, accumulatedTokens };
+  }
+
   override async _generate(
     messages: BaseMessage[],
     options: this['ParsedCallOptions'],
@@ -125,31 +196,75 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     resolveReasoningEffort(options?.reasoning, options?.reasoningEffort);
     this.genCount += 1;
     this.turnsSinceCompact += 1;
+    const tools = options?.tools?.map(maybeXai) ?? this.boundTools;
     let input = messages.flatMap(messageToInput);
-
-    // Compact the incoming history when it's long or over the token budget.
-    const overBudget = estimateTokens(input) > this.compactAtTokens;
-    const onSchedule = this.genCount % this.compactEvery === 0;
-    if (input.length > 1 && (onSchedule || overBudget)) {
-      const head = input.slice(0, -1);
-      const tail = input.slice(-1);
-      const compaction = await this.engine.compactInput(head, { signal: options?.signal });
-      const preTokens = compaction.usage?.input_tokens ?? estimateTokens(head);
-      const recordTokens = compaction.usage?.output_tokens ?? 0;
-      this.estimatedTokensSaved += Math.max(0, preTokens - recordTokens);
-      this.totalCompactions += 1;
-      this.turnsSinceCompact = 0;
-      this.onCompact?.({
-        totalCompactions: this.totalCompactions,
-        estimatedTokensSaved: this.estimatedTokensSaved,
-        droppedMessageCount: compaction.usage?.dropped_message_count ?? head.length,
-        atTurn: this.genCount,
-        compaction,
-      });
-      input = [...buildCompactedTranscript(compaction), ...tail];
+    if (this.policy.pinnedInvariants.length > 0) {
+      input = ensurePinnedLedger(input, this.policy.pinnedInvariants);
     }
 
-    const tools = options?.tools?.map(maybeXai) ?? this.boundTools;
+    let compactedThisTurn = false;
+    if (this.policy.costPolicy === 'cliff-aware') {
+      const pre = await runPreFlightCliffGuard({
+        policy: this.policy,
+        messages: input,
+        pendingCount: 1,
+        accumulatedTokens: 0,
+        observedCompactionRatio: this.observedCompactionRatio,
+        instructions: this.instructions,
+        tools,
+        compactSegment: (toCompact, tail, projectedInputTokens) =>
+          this.runCompaction(toCompact, tail, 'cliff-preflight', options?.signal, projectedInputTokens),
+      });
+      if (pre.compacted) {
+        compactedThisTurn = true;
+        input = pre.messages;
+      } else if (input.length > 1) {
+        const currentTokens = estimateInputTokens(input, this.instructions, tools);
+        const decision = evaluatePostTurnCompaction({
+          policy: this.policy,
+          turnCount: this.genCount,
+          compactEvery: this.compactEvery,
+          compactAtTokens: this.compactAtTokens,
+          currentTokens,
+          observedCompactionRatio: this.observedCompactionRatio,
+        });
+        if (decision.action === 'compact') {
+          const { head, tail } = splitPreFlightCompaction(input, 1);
+          if (head.length > 0) {
+            compactedThisTurn = true;
+            input = (
+              await this.runCompaction(head, tail, decision.reason ?? 'schedule', options?.signal)
+            ).messages;
+          }
+        } else if (decision.action === 'skip' && decision.skipReason) {
+          this.skippedCompactions += 1;
+          this.onCompactionSkip?.({
+            atTurn: this.genCount,
+            currentTokens,
+            projectedRemainingSavings: decision.projectedRemainingSavings,
+            compactionCost: decision.compactionCost,
+            remainingTurns: decision.remainingTurns,
+            reason: decision.skipReason,
+          });
+        }
+      }
+    } else {
+      // Legacy 'fixed' policy: compact incoming history on schedule or over token budget.
+      const overBudget = estimateInputTokens(input) > this.compactAtTokens;
+      const onSchedule = this.genCount % this.compactEvery === 0;
+      if (input.length > 1 && (onSchedule || overBudget)) {
+        compactedThisTurn = true;
+        input = (
+          await this.runCompaction(
+            input.slice(0, -1),
+            input.slice(-1),
+            overBudget && !onSchedule ? 'budget' : 'schedule',
+            options?.signal,
+          )
+        ).messages;
+      }
+    }
+
     const completion = await this.engine.createResponse(input, {
       tools,
       signal: options?.signal,
@@ -159,6 +274,19 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     });
 
     const text = extractAssistantText(completion);
+    if (compactedThisTurn && this.policy.pinnedInvariants.length > 0) {
+      const warning = checkPostCompactionReplyRecall({
+        replyText: text,
+        completion,
+        invariants: this.policy.pinnedInvariants,
+        mode: this.policy.recallCheckMode,
+        verifier: this.recallVerifier,
+        atTurn: this.genCount,
+        totalCompactions: this.totalCompactions,
+      });
+      if (warning) this.onRecallWarning?.(warning);
+    }
+
     const reasoningItems = (completion.output ?? []).filter((item) => item.type === 'reasoning');
     const toolCalls = this.engine.getToolCalls(completion).map((c) => ({
       id: c.call_id ?? c.id ?? '',
@@ -281,10 +409,6 @@ function flattenOpenAiTool(tool: unknown): Tool {
     return out;
   }
   return t as Tool;
-}
-
-function estimateTokens(input: ResponsesInputItem[]): number {
-  return Math.ceil(JSON.stringify(input).length / 4);
 }
 
 function safeJson(s: string | undefined): Record<string, unknown> {

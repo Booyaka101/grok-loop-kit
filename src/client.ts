@@ -1,7 +1,9 @@
 import type {
   CallOptions,
   CompactionItem,
+  CompactionReason,
   CompletionWithMeta,
+  CostPolicy,
   FunctionCallItem,
   GrokLoopOptions,
   GrokLoopState,
@@ -13,6 +15,18 @@ import type {
   Tool,
   ToolOutput,
 } from './types.js';
+import {
+  POLICY_DEFAULTS,
+  applyCompactionOutcome,
+  checkPostCompactionReplyRecall,
+  ensurePinnedLedger,
+  estimateInputTokens,
+  evaluatePostTurnCompaction,
+  normalizePinnedInvariants,
+  resolvePolicyConfig,
+  runPreFlightCliffGuard,
+  type ResolvedPolicyConfig,
+} from './policy.js';
 
 /** Per-request overrides threaded through the HTTP layer. */
 type PerCall = Omit<CallOptions, 'tools'>;
@@ -69,6 +83,9 @@ function assignDefined(target: Record<string, unknown>, source: Record<string, u
 export class GrokLoopClient {
   readonly compactEvery: number;
   readonly compactAtTokens: number;
+  readonly costPolicy: CostPolicy;
+  readonly cliffTokens: number;
+  readonly cliffMarginTokens: number;
   readonly model: string;
   readonly baseUrl: string;
   readonly maxRetries: number;
@@ -85,6 +102,8 @@ export class GrokLoopClient {
   turnsSinceCompact = 0;
   /** Compactions performed over this client's lifetime. */
   totalCompactions = 0;
+  /** Premature compactions skipped under `'cliff-aware'` mode. */
+  skippedCompactions = 0;
   /** Cumulative estimate of context tokens removed by compaction. */
   estimatedTokensSaved = 0;
 
@@ -93,16 +112,28 @@ export class GrokLoopClient {
   private readonly headers: Record<string, string>;
   private readonly timeoutMs?: number;
   private readonly onCompact?: GrokLoopOptions['onCompact'];
+  private readonly onCompactionSkip?: GrokLoopOptions['onCompactionSkip'];
+  private readonly recallVerifier?: GrokLoopOptions['recallVerifier'];
+  private readonly onRecallWarning?: GrokLoopOptions['onRecallWarning'];
   private readonly extraBody?: Record<string, unknown>;
   private readonly fetchImpl: typeof fetch;
+  private readonly policy: ResolvedPolicyConfig;
   /** input_tokens reported by the most recent completion (context-size proxy). */
   private lastInputTokens = 0;
+  /** Exponential moving average of observed compacted_record / pre_tokens ratio. */
+  private observedCompactionRatio: number = POLICY_DEFAULTS.initialCompactionRatio;
+  /** True when the next completion should run post-compaction recall verification. */
+  private pendingRecallCheck = false;
 
   constructor(apiKey: string, opts: GrokLoopOptions = {}) {
     if (!apiKey) throw new Error('grok-loop-kit: apiKey is required');
     this.apiKey = apiKey;
     this.compactEvery = opts.compactEvery ?? DEFAULTS.compactEvery;
     this.compactAtTokens = opts.compactAtTokens ?? DEFAULTS.compactAtTokens;
+    this.policy = resolvePolicyConfig(opts);
+    this.costPolicy = this.policy.costPolicy;
+    this.cliffTokens = this.policy.cliffTokens;
+    this.cliffMarginTokens = this.policy.cliffMarginTokens;
     this.model = opts.model ?? DEFAULTS.model;
     this.baseUrl = (opts.baseUrl ?? DEFAULTS.baseUrl).replace(/\/$/, '');
     this.maxRetries = opts.maxRetries ?? DEFAULTS.maxRetries;
@@ -111,6 +142,9 @@ export class GrokLoopClient {
     this.headers = opts.headers ?? {};
     this.timeoutMs = opts.timeoutMs;
     this.onCompact = opts.onCompact;
+    this.onCompactionSkip = opts.onCompactionSkip;
+    this.recallVerifier = opts.recallVerifier;
+    this.onRecallWarning = opts.onRecallWarning;
     this.extraBody = opts.extraBody;
     this.reasoningEffort = resolveReasoningEffort(opts.reasoning, opts.reasoningEffort);
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
@@ -118,6 +152,23 @@ export class GrokLoopClient {
       throw new Error('grok-loop-kit: no fetch available; pass opts.fetch on older runtimes');
     }
     if (this.compactEvery < 1) throw new Error('grok-loop-kit: compactEvery must be >= 1');
+  }
+
+  /** Currently configured capped plaintext pinned invariants. */
+  get pinnedInvariants(): readonly string[] {
+    return this.policy.pinnedInvariants;
+  }
+
+  /** Replace the pinned-invariant ledger, enforcing strict item and character caps. */
+  setPinnedInvariants(invariants: readonly string[]): void {
+    this.policy.pinnedInvariants = normalizePinnedInvariants(
+      invariants,
+      this.policy.maxPinnedInvariants,
+      this.policy.maxPinnedInvariantChars,
+    );
+    if (this.messages.length > 0) {
+      this.messages = ensurePinnedLedger(this.messages, this.policy.pinnedInvariants);
+    }
   }
 
   /**
@@ -131,7 +182,7 @@ export class GrokLoopClient {
   ): Promise<CompletionWithMeta> {
     resolveReasoningEffort(opts?.reasoning, opts?.reasoningEffort);
     this.messages.push({ role: 'user', content: userContent });
-    return this.runTurn(tools, opts);
+    return this.runTurn(1, tools, opts);
   }
 
   /**
@@ -147,7 +198,7 @@ export class GrokLoopClient {
     for (const o of outputs) {
       this.messages.push({ type: 'function_call_output', call_id: o.call_id, output: o.output });
     }
-    return this.runTurn(tools, opts);
+    return this.runTurn(outputs.length, tools, opts);
   }
 
   /** Clear all loop state (transcript and counters), keeping configuration. */
@@ -157,13 +208,16 @@ export class GrokLoopClient {
     this.accumulatedTokens = 0;
     this.turnsSinceCompact = 0;
     this.totalCompactions = 0;
+    this.skippedCompactions = 0;
     this.estimatedTokensSaved = 0;
     this.lastInputTokens = 0;
+    this.observedCompactionRatio = POLICY_DEFAULTS.initialCompactionRatio;
+    this.pendingRecallCheck = false;
   }
 
   /** Snapshot the loop state for persistence (JSON-serializable). */
   getState(): GrokLoopState {
-    return {
+    const state: GrokLoopState = {
       version: 1,
       messages: this.messages,
       turnCount: this.turnCount,
@@ -173,18 +227,46 @@ export class GrokLoopClient {
       estimatedTokensSaved: this.estimatedTokensSaved,
       lastInputTokens: this.lastInputTokens,
     };
+    if (this.skippedCompactions > 0) state.skippedCompactions = this.skippedCompactions;
+    if (this.observedCompactionRatio !== POLICY_DEFAULTS.initialCompactionRatio) {
+      state.observedCompactionRatio = this.observedCompactionRatio;
+    }
+    if (this.policy.pinnedInvariants.length > 0) {
+      state.pinnedInvariants = [...this.policy.pinnedInvariants];
+    }
+    if (this.pendingRecallCheck) state.pendingRecallCheck = true;
+    return state;
   }
 
   /** Restore loop state produced by `getState()` (e.g. to resume a conversation). */
   loadState(state: GrokLoopState): void {
     if (state.version !== 1) throw new Error(`grok-loop-kit: unsupported state version ${state.version}`);
+    if (state.pinnedInvariants !== undefined) {
+      this.policy.pinnedInvariants = normalizePinnedInvariants(
+        state.pinnedInvariants,
+        this.policy.maxPinnedInvariants,
+        this.policy.maxPinnedInvariantChars,
+      );
+    }
     this.messages = state.messages ?? [];
     this.turnCount = state.turnCount ?? 0;
     this.accumulatedTokens = state.accumulatedTokens ?? 0;
     this.turnsSinceCompact = state.turnsSinceCompact ?? 0;
     this.totalCompactions = state.totalCompactions ?? 0;
+    this.skippedCompactions = state.skippedCompactions ?? 0;
     this.estimatedTokensSaved = state.estimatedTokensSaved ?? 0;
     this.lastInputTokens = state.lastInputTokens ?? 0;
+    if (
+      typeof state.observedCompactionRatio === 'number' &&
+      Number.isFinite(state.observedCompactionRatio) &&
+      state.observedCompactionRatio > 0 &&
+      state.observedCompactionRatio <= 1
+    ) {
+      this.observedCompactionRatio = state.observedCompactionRatio;
+    } else {
+      this.observedCompactionRatio = POLICY_DEFAULTS.initialCompactionRatio;
+    }
+    this.pendingRecallCheck = Boolean(state.pendingRecallCheck);
   }
 
   /**
@@ -210,32 +292,7 @@ export class GrokLoopClient {
 
   /** Force a compaction of the current transcript right now. */
   async compact(): Promise<RawCompaction> {
-    const compaction = await this.postCompact(this.messages);
-    const droppedMessageCount = compaction.usage?.dropped_message_count ?? this.messages.length;
-
-    // Per xAI docs, the compaction reply's usage reports pre-compaction
-    // conversation tokens (`input_tokens`) and the compacted record size
-    // (`output_tokens`). Tokens removed from context = input - output. Fall back
-    // to the last request's context size if the reply omits usage.
-    const preTokens = compaction.usage?.input_tokens ?? this.lastInputTokens;
-    const compactedRecordTokens = compaction.usage?.output_tokens ?? 0;
-    this.estimatedTokensSaved += Math.max(0, preTokens - compactedRecordTokens);
-
-    // Reuse the compaction result the way the API expects: spread items back
-    // VERBATIM. String-shaped replies (mocks/gateways) become a single message.
-    this.messages = buildCompactedTranscript(compaction);
-    this.accumulatedTokens = 0;
-    this.turnsSinceCompact = 0;
-    this.totalCompactions += 1;
-
-    this.onCompact?.({
-      totalCompactions: this.totalCompactions,
-      estimatedTokensSaved: this.estimatedTokensSaved,
-      droppedMessageCount,
-      atTurn: this.turnCount,
-      compaction,
-    });
-    return compaction;
+    return this.compactSegment(this.messages, [], 'manual');
   }
 
   /**
@@ -256,24 +313,106 @@ export class GrokLoopClient {
     };
     resolveReasoningEffort(perCall.reasoning, perCall.reasoningEffort);
     this.messages.push({ role: 'user', content: userContent });
-    this.turnCount += 1;
-    this.turnsSinceCompact += 1;
+    const preflightCompacted = await this.prepareTurn(1, opts.tools, perCall);
     const completion = await this.streamResponses(this.messages, opts.tools, opts.onToken, perCall);
-    return this.finalizeTurn(completion);
+    return this.finalizeTurn(completion, preflightCompacted);
   }
 
   /** One model round-trip against the current transcript + optional compaction. */
-  private async runTurn(tools?: Tool[], perCall?: PerCall): Promise<CompletionWithMeta> {
+  private async runTurn(
+    pendingCount: number,
+    tools?: Tool[],
+    perCall?: PerCall,
+  ): Promise<CompletionWithMeta> {
     // Validate per-call reasoning before incrementing turn counters.
     resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort);
+    const preflightCompacted = await this.prepareTurn(pendingCount, tools, perCall);
+    const completion = await this.postResponses(this.messages, tools, perCall);
+    return this.finalizeTurn(completion, preflightCompacted);
+  }
+
+  /** Shared pre-flight setup: advance counters, inject ledger, guard 200k cliff. */
+  private async prepareTurn(
+    pendingCount: number,
+    tools?: Tool[],
+    perCall?: PerCall,
+  ): Promise<boolean> {
     this.turnCount += 1;
     this.turnsSinceCompact += 1;
-    const completion = await this.postResponses(this.messages, tools, perCall);
-    return this.finalizeTurn(completion);
+    if (this.policy.pinnedInvariants.length > 0) {
+      this.messages = ensurePinnedLedger(this.messages, this.policy.pinnedInvariants);
+    }
+
+    const result = await runPreFlightCliffGuard({
+      policy: this.policy,
+      messages: this.messages,
+      pendingCount,
+      accumulatedTokens: this.accumulatedTokens,
+      observedCompactionRatio: this.observedCompactionRatio,
+      instructions: this.instructions,
+      tools,
+      compactSegment: async (toCompact, tail, projectedInputTokens) => {
+        await this.compactSegment(toCompact, tail, 'cliff-preflight', projectedInputTokens, perCall);
+        return { messages: this.messages, accumulatedTokens: this.accumulatedTokens };
+      },
+    });
+    return result.compacted;
+  }
+
+  /** Shared compaction execution used by manual, post-turn, and pre-flight paths. */
+  private async compactSegment(
+    toCompact: ResponsesInputItem[],
+    tail: ResponsesInputItem[],
+    reason: CompactionReason,
+    projectedInputTokens?: number,
+    perCall?: PerCall,
+  ): Promise<RawCompaction> {
+    const compaction = await this.postCompact(toCompact, perCall);
+    const fallbackPre = tail.length === 0 ? this.lastInputTokens : estimateInputTokens(toCompact);
+    const nextCompactions = this.totalCompactions + 1;
+    const outcome = applyCompactionOutcome({
+      compaction,
+      toCompact,
+      tail,
+      fallbackPreTokens: fallbackPre,
+      observedCompactionRatio: this.observedCompactionRatio,
+      policy: this.policy,
+      atTurn: this.turnCount,
+      totalCompactions: nextCompactions,
+      buildTranscript: buildCompactedTranscript,
+    });
+
+    this.estimatedTokensSaved += outcome.tokensSaved;
+    this.observedCompactionRatio = outcome.observedCompactionRatio;
+    this.messages = outcome.messages;
+    this.accumulatedTokens = tail.length
+      ? outcome.compactedRecordTokens + estimateInputTokens(tail)
+      : 0;
+    this.turnsSinceCompact = 0;
+    this.totalCompactions = nextCompactions;
+
+    if (this.policy.pinnedInvariants.length > 0) {
+      this.pendingRecallCheck = true;
+      if (outcome.recallWarning) this.onRecallWarning?.(outcome.recallWarning);
+    }
+
+    this.onCompact?.({
+      totalCompactions: this.totalCompactions,
+      estimatedTokensSaved: this.estimatedTokensSaved,
+      droppedMessageCount: outcome.droppedMessageCount,
+      atTurn: this.turnCount,
+      compaction,
+      reason,
+      ...(projectedInputTokens !== undefined ? { projectedInputTokens } : {}),
+    });
+    return compaction;
   }
 
   /** Shared post-completion bookkeeping: preserve output, tally tokens, compact. */
-  private async finalizeTurn(completion: RawCompletion): Promise<CompletionWithMeta> {
+  private async finalizeTurn(
+    completion: RawCompletion,
+    preflightCompacted = false,
+  ): Promise<CompletionWithMeta> {
     // Preserve ALL output items verbatim (messages, reasoning, function_calls)
     // so tool-calling continuations reference the right call ids.
     if (Array.isArray(completion.output) && completion.output.length) {
@@ -290,9 +429,52 @@ export class GrokLoopClient {
       this.accumulatedTokens = inTok + (completion.usage?.output_tokens ?? 0);
     }
 
-    // Compaction is due on a `compactEvery` boundary OR over the token budget.
-    if (this.turnCount % this.compactEvery === 0 || this.accumulatedTokens > this.compactAtTokens) {
-      await this.compact();
+    if (this.pendingRecallCheck) {
+      this.pendingRecallCheck = false;
+      const warning = checkPostCompactionReplyRecall({
+        replyText: extractAssistantText(completion),
+        completion,
+        invariants: this.policy.pinnedInvariants,
+        mode: this.policy.recallCheckMode,
+        verifier: this.recallVerifier,
+        atTurn: this.turnCount,
+        totalCompactions: this.totalCompactions,
+      });
+      if (warning) this.onRecallWarning?.(warning);
+    }
+
+    const currentTokens =
+      this.policy.costPolicy === 'cliff-aware' && this.accumulatedTokens === 0
+        ? estimateInputTokens(this.messages, this.instructions)
+        : this.accumulatedTokens;
+
+    const skipSameTurnAfterPreflight =
+      preflightCompacted &&
+      this.policy.costPolicy === 'cliff-aware' &&
+      currentTokens < this.policy.cliffThreshold;
+
+    if (!skipSameTurnAfterPreflight) {
+      const decision = evaluatePostTurnCompaction({
+        policy: this.policy,
+        turnCount: this.turnCount,
+        compactEvery: this.compactEvery,
+        compactAtTokens: this.compactAtTokens,
+        currentTokens,
+        observedCompactionRatio: this.observedCompactionRatio,
+      });
+      if (decision.action === 'compact') {
+        await this.compactSegment(this.messages, [], decision.reason ?? 'schedule');
+      } else if (decision.action === 'skip' && decision.skipReason) {
+        this.skippedCompactions += 1;
+        this.onCompactionSkip?.({
+          atTurn: this.turnCount,
+          currentTokens,
+          projectedRemainingSavings: decision.projectedRemainingSavings,
+          compactionCost: decision.compactionCost,
+          remainingTurns: decision.remainingTurns,
+          reason: decision.skipReason,
+        });
+      }
     }
 
     return {

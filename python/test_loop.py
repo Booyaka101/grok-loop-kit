@@ -43,10 +43,14 @@ def make_stream_poster(input_tokens=120, output_tokens=40):
 
 def make_mock_poster(input_tokens=120, output_tokens=40, compaction_array=False,
                      emit_tool_call=False, fail_first=0, scale=False,
-                     emit_refusal=False, emit_reasoning=False):
-    state = {"responses": 0, "compact": 0, "failed": 0, "to_fail": fail_first, "bodies": []}
+                     emit_refusal=False, emit_reasoning=False,
+                     token_estimate_usage=False, compaction_output_tokens=None,
+                     reply_text=None):
+    state = {"responses": 0, "compact": 0, "failed": 0, "to_fail": fail_first, "bodies": [], "paths": []}
 
     def poster(base_url, path, body, api_key, headers=None, timeout=None):
+        import json as _json
+        import math as _math
         assert api_key, "api_key forwarded"
         if state["to_fail"] > 0:
             state["to_fail"] -= 1
@@ -56,11 +60,22 @@ def make_mock_poster(input_tokens=120, output_tokens=40, compaction_array=False,
         if path == "/responses/compact":
             n = len(body["input"])
             state["compact"] += 1
+            state["paths"].append(path)
             output = (
                 [{"type": "compaction", "id": f"cmp_{state['compact']}",
                   "encrypted_content": f"enc({n})"}]
                 if compaction_array
                 else f"[COMPACTED: {n} turns condensed]"
+            )
+            compact_in = (
+                _math.ceil(len(_json.dumps(body["input"], separators=(",", ":"))) / 4)
+                if token_estimate_usage
+                else n * 50
+            )
+            compact_out = (
+                compaction_output_tokens
+                if compaction_output_tokens is not None
+                else (max(200, compact_in // 10) if token_estimate_usage else max(8, n // 2))
             )
             return {
                 "id": f"cmp_{state['compact']}",
@@ -68,12 +83,13 @@ def make_mock_poster(input_tokens=120, output_tokens=40, compaction_array=False,
                 "model": body["model"],
                 "output": output,
                 # Doc semantics: input=pre-compaction tokens, output=compacted record.
-                "usage": {"input_tokens": n * 50, "output_tokens": max(8, n // 2),
+                "usage": {"input_tokens": compact_in, "output_tokens": compact_out,
                           "dropped_message_count": n},
             }
 
         if path == "/responses":
             state["responses"] += 1
+            state["paths"].append(path)
             state["bodies"].append(body)
             turn = state["responses"]
             last = body["input"][-1]
@@ -85,12 +101,21 @@ def make_mock_poster(input_tokens=120, output_tokens=40, compaction_array=False,
                 output = [{"type": "message", "role": "assistant",
                            "content": [{"type": "refusal", "refusal": "I cannot help with that."}]}]
             else:
+                text = (
+                    reply_text(turn, body["input"])
+                    if callable(reply_text)
+                    else (reply_text if reply_text is not None else f"reply #{turn}")
+                )
                 output = [{"type": "message", "role": "assistant",
-                           "content": [{"type": "output_text", "text": f"reply #{turn}"}]}]
+                           "content": [{"type": "output_text", "text": text}]}]
             if emit_reasoning:
                 output = [{"type": "reasoning", "id": f"rs_{turn}", "summary": []}] + output
-            in_tok = 60 * len(body["input"]) if scale else input_tokens
-            out_tok = 30 if scale else output_tokens
+            if token_estimate_usage:
+                in_tok = _math.ceil(len(_json.dumps(body["input"], separators=(",", ":"))) / 4)
+                out_tok = output_tokens
+            else:
+                in_tok = 60 * len(body["input"]) if scale else input_tokens
+                out_tok = 30 if scale else output_tokens
             return {
                 "id": f"resp_{turn}", "object": "response", "status": "completed",
                 "model": body["model"], "output": output,
@@ -717,6 +742,467 @@ def test_stream_http_error_raises_runtime_error():
     print("OK: stream HTTP error surfaced cleanly")
 
 
+def test_cliff_aware_prevents_200k_crossing():
+    from grok_loop_kit import estimate_input_tokens
+    events = []
+    poster, state = make_mock_poster(token_estimate_usage=True, compaction_array=True)
+    client = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        cliff_tokens=200_000,
+        cliff_margin_tokens=16_000,
+        compact_every=50,
+        compact_at_tokens=195_000,
+        on_compact=events.append,
+        poster=poster,
+    )
+    chunk = "w" * 240_000  # ~60k tokens
+    for i in range(1, 6):
+        client.send_message(f"turn-{i}:{chunk}")
+
+    assert client.total_compactions >= 1
+    assert any(
+        e.reason == "cliff-preflight" and (e.projectedInputTokens or 0) >= 184_000
+        for e in events
+    )
+    assert len(state["bodies"]) == 5
+    for idx, body in enumerate(state["bodies"], 1):
+        sent = estimate_input_tokens(body["input"])
+        assert sent < 200_000, f"/responses #{idx} crossed 200k cliff: {sent}"
+    print("OK: cliff-aware prevents 200k crossing")
+
+
+def test_cliff_aware_huge_single_tool_output_and_head_pairing():
+    from grok_loop_kit import estimate_input_tokens
+
+    # 1. Huge single tool output forces full pre-flight compaction BEFORE /responses
+    events = []
+    poster, state = make_mock_poster(
+        token_estimate_usage=True, emit_tool_call=True, compaction_array=True
+    )
+    client = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        cliff_tokens=200_000,
+        cliff_margin_tokens=16_000,
+        compact_every=20,
+        compact_at_tokens=195_000,
+        on_compact=events.append,
+        poster=poster,
+    )
+    tools = [{"type": "function", "name": "read_log", "parameters": {"type": "object"}}]
+    r1 = client.send_message("inspect log", tools)
+    call_id = client.get_tool_calls(r1.raw)[0]["call_id"]
+    r2 = client.send_tool_outputs([{"call_id": call_id, "output": "L" * 840_000}], tools)
+
+    assert client.total_compactions == 1
+    assert r2["_grokLoopKit"].turnsSinceCompact == 0
+    assert events[0].reason == "cliff-preflight"
+    assert state["paths"] == ["/responses", "/responses/compact", "/responses"]
+    assert estimate_input_tokens(state["bodies"][1]["input"], tools=tools) < 5_000
+    assert state["bodies"][1]["input"][0]["type"] == "compaction"
+
+    # 2. Head pre-flight compaction preserves function_call + function_call_output pairing
+    p2, s2 = make_mock_poster(
+        token_estimate_usage=True, emit_tool_call=True, compaction_array=True
+    )
+    c2 = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        cliff_tokens=4_000,
+        cliff_margin_tokens=400,
+        compact_every=50,
+        compact_at_tokens=50_000,
+        min_compacted_tokens=100,
+        poster=p2,
+    )
+    first = c2.send_message("h1:" + "x" * 5_600, tools)
+    c2.send_tool_outputs(
+        [{"call_id": c2.get_tool_calls(first.raw)[0]["call_id"], "output": "y" * 5_600}], tools
+    )
+    third = c2.send_message("now check kyoto", tools)
+    cid3 = c2.get_tool_calls(third.raw)[0]["call_id"]
+    c2.send_tool_outputs([{"call_id": cid3, "output": "z" * 4_800}], tools)
+
+    last_input = s2["bodies"][-1]["input"]
+    assert last_input[0]["type"] == "compaction"
+    assert any(i.get("type") == "function_call" and i.get("call_id") == cid3 for i in last_input)
+    assert any(
+        i.get("type") == "function_call_output" and i.get("call_id") == cid3 for i in last_input
+    )
+    assert estimate_input_tokens(last_input) < 4_000
+
+    # 3. Head compaction falls back to full compaction if compacted head + tail still >= threshold
+    p3, s3 = make_mock_poster(
+        token_estimate_usage=True, compaction_array=True, compaction_output_tokens=3_000
+    )
+    c3 = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        cliff_tokens=4_000,
+        cliff_margin_tokens=400,
+        compact_every=50,
+        compact_at_tokens=50_000,
+        min_compacted_tokens=100,
+        poster=p3,
+    )
+    c3.send_message("a" * 10_000)
+    c3.send_message("b" * 6_000)
+    assert s3["compact"] == 2
+    assert len(s3["bodies"][-1]["input"]) == 1
+    assert s3["bodies"][-1]["input"][0]["type"] == "compaction"
+
+    # 4. Pre-flight guard protects stream_message as well
+    sp, _ = make_stream_poster()
+    cp, cs = make_mock_poster(token_estimate_usage=True, compaction_array=True)
+    sc = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        cliff_tokens=2_000,
+        cliff_margin_tokens=200,
+        compact_every=50,
+        compact_at_tokens=50_000,
+        stream_poster=sp,
+        poster=cp,
+    )
+    sc.stream_message("s" * 10_000)
+    assert cs["compact"] == 1
+    print("OK: cliff-aware tool output, head pairing, fallback, and stream pre-flight")
+
+
+def test_cliff_aware_premature_skip_and_worthwhile_compaction():
+    skipped = []
+    poster, state = make_mock_poster(input_tokens=600, output_tokens=50)
+    small = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        compact_every=4,
+        compact_at_tokens=500,
+        expected_remaining_turns=4,
+        min_compacted_tokens=400,
+        on_compaction_skip=skipped.append,
+        poster=poster,
+    )
+    for i in range(4):
+        small.send_message(f"short-{i}")
+    assert state["compact"] == 0
+    assert small.skipped_compactions >= 1
+    assert skipped[0].reason == "insufficient-savings"
+    assert skipped[0].projectedRemainingSavings <= skipped[0].compactionCost
+
+    # End-of-session (expected_total_turns reached) skips compaction
+    p2, s2 = make_mock_poster(input_tokens=20_000, output_tokens=500)
+    sk2 = []
+    ending = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        compact_every=2,
+        compact_at_tokens=100_000,
+        expected_total_turns=2,
+        on_compaction_skip=sk2.append,
+        poster=p2,
+    )
+    ending.send_message("t1")
+    ending.send_message("t2")
+    assert s2["compact"] == 0
+    assert sk2[-1].reason == "no-remaining-turns"
+
+    # 1 remaining turn at 20.5k skips; 4 remaining turns compacts; near-cliff compacts even with 1 turn
+    one_left = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        compact_every=1,
+        compact_at_tokens=10_000,
+        expected_remaining_turns=1,
+        poster=p2,
+    )
+    one_left.send_message("t1")
+    assert s2["compact"] == 0
+
+    worthwhile = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        compact_every=1,
+        compact_at_tokens=10_000,
+        expected_remaining_turns=4,
+        poster=p2,
+    )
+    worthwhile.send_message("t1")
+    assert s2["compact"] == 1
+
+    near_cliff = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        cliff_tokens=20_000,
+        cliff_margin_tokens=1_000,
+        compact_every=10,
+        compact_at_tokens=50_000,
+        expected_remaining_turns=1,
+        poster=p2,
+    )
+    near_cliff.send_message("t1")
+    assert s2["compact"] == 2
+    print("OK: cliff-aware premature compaction skip and break-even")
+
+
+def test_pinned_invariants_caps_survival_and_recall_warnings():
+    import json as _json
+    from grok_loop_kit import PINNED_LEDGER_HEADER, normalize_pinned_invariants
+
+    # Strict cap validation
+    try:
+        normalize_pinned_invariants([f"inv-{i}" for i in range(17)], max_items=16, max_chars=2000)
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "exceeds max_pinned_invariants" in str(exc)
+
+    try:
+        normalize_pinned_invariants(["a" * 120], max_items=16, max_chars=100)
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "exceeds max_pinned_invariant_chars" in str(exc)
+
+    # Survival across multiple verbatim array compactions without false warnings
+    warnings = []
+    poster, state = make_mock_poster(compaction_array=True)
+    client = GrokLoopClient(
+        "test-key",
+        compact_every=3,
+        pinned_invariants=["CANARY: ORBIT-42", "Never drop production tables", "CANARY: ORBIT-42"],
+        on_recall_warning=warnings.append,
+        poster=poster,
+    )
+    assert client.pinned_invariants == ["CANARY: ORBIT-42", "Never drop production tables"]
+    for i in range(1, 8):
+        client.send_message(f"turn {i}")
+    assert client.total_compactions == 2
+    assert warnings == []
+
+    last_input = state["bodies"][-1]["input"]
+    assert last_input[0]["type"] == "compaction"
+    ledgers = [
+        m for m in last_input
+        if m.get("role") == "system" and isinstance(m.get("content"), str)
+        and m["content"].startswith(PINNED_LEDGER_HEADER)
+    ]
+    assert len(ledgers) == 1
+    assert "CANARY: ORBIT-42" in ledgers[0]["content"]
+    assert "Never drop production tables" in ledgers[0]["content"]
+
+    # State round-trip + cap enforcement on load_state
+    client.set_pinned_invariants(["CANARY: NOVA-99"])
+    snap = _json.loads(_json.dumps(client.get_state()))
+    assert snap["pinned_invariants"] == ["CANARY: NOVA-99"]
+    resumed = GrokLoopClient("test-key", max_pinned_invariant_chars=50, poster=poster)
+    try:
+        resumed.load_state({**snap, "pinned_invariants": ["x" * 60]})
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "exceeds max_pinned_invariant_chars" in str(exc)
+
+    # Plaintext compactor dropping invariants -> warning with remediatedByLedger=True
+    auto_warnings = []
+    p_plain, _ = make_mock_poster(compaction_array=False)
+    c_plain = GrokLoopClient(
+        "test-key",
+        compact_every=2,
+        pinned_invariants=["CANARY-ALPHA"],
+        on_recall_warning=auto_warnings.append,
+        poster=p_plain,
+    )
+    c_plain.send_message("m1")
+    c_plain.send_message("m2")
+    assert len(auto_warnings) == 1
+    assert auto_warnings[0].source == "compaction-output"
+    assert auto_warnings[0].remediatedByLedger is True
+    assert auto_warnings[0].missingInvariants == ["CANARY-ALPHA"]
+
+    # 'reply' mode checks first assistant reply after compaction
+    reply_warnings = []
+    p_reply, _ = make_mock_poster(
+        compaction_array=True,
+        reply_text=lambda turn, _inp: "missing token" if turn == 3 else "kept CANARY-BETA",
+    )
+    c_reply = GrokLoopClient(
+        "test-key",
+        compact_every=2,
+        pinned_invariants=["CANARY-BETA"],
+        recall_check_mode="reply",
+        on_recall_warning=reply_warnings.append,
+        poster=p_reply,
+    )
+    for i in range(1, 6):
+        c_reply.send_message(f"m{i}")
+    assert len(reply_warnings) == 1
+    assert reply_warnings[0].atTurn == 3
+    assert reply_warnings[0].source == "post-compaction-reply"
+    assert reply_warnings[0].remediatedByLedger is False
+
+    # Custom recall_verifier hook
+    custom_warnings = []
+    c_custom = GrokLoopClient(
+        "test-key",
+        compact_every=2,
+        pinned_invariants=["RULE-1"],
+        recall_verifier=lambda ctx: list(ctx.pinnedInvariants),
+        on_recall_warning=custom_warnings.append,
+        poster=poster,
+    )
+    c_custom.send_message("m1")
+    c_custom.send_message("m2")
+    c_custom.send_message("m3")
+    assert len(custom_warnings) == 1
+    assert custom_warnings[0].source == "custom"
+    print("OK: pinned invariants caps, survival, and recall warnings")
+
+
+def test_async_and_langchain_cliff_aware_parity():
+    from grok_loop_kit import estimate_input_tokens
+
+    # AsyncGrokLoopClient exposes cliff-aware properties and runs pre-flight guard
+    async def run_async_client():
+        poster, state = make_mock_poster(token_estimate_usage=True, compaction_array=True)
+        ac = AsyncGrokLoopClient(
+            "test-key",
+            cost_policy="cliff-aware",
+            cliff_tokens=4_000,
+            cliff_margin_tokens=400,
+            pinned_invariants=["CANARY-ASYNC"],
+            poster=poster,
+        )
+        assert ac.cost_policy == "cliff-aware"
+        assert ac.pinned_invariants == ["CANARY-ASYNC"]
+        await ac.send_message("A" * 20_000)
+        assert ac.total_compactions == 1
+        assert estimate_input_tokens(state["bodies"][0]["input"]) < 4_000
+
+    asyncio.run(run_async_client())
+
+    # GrokLoopChatModel sync + async cliff-aware + premature skip + pinned invariants
+    with _with_langchain_stub() as (_SystemMessage, HumanMessage, AIMessage, ToolMessage):
+        import grok_loop_kit
+        GrokLoopChatModel = grok_loop_kit.GrokLoopChatModel
+
+        skipped = []
+        warnings = []
+        poster, state = make_mock_poster(
+            token_estimate_usage=True, compaction_array=True, reply_text="reply without token"
+        )
+        model = GrokLoopChatModel(
+            cost_policy="cliff-aware",
+            cliff_tokens=4_000,
+            cliff_margin_tokens=400,
+            compact_every=2,
+            compact_at_tokens=100,
+            expected_remaining_turns=1,
+            pinned_invariants=["CANARY-LC"],
+            recall_check_mode="reply",
+            on_compaction_skip=skipped.append,
+            on_recall_warning=warnings.append,
+            poster=poster,
+        )
+        model.invoke([HumanMessage("hi"), AIMessage("ok"), HumanMessage("next")])
+        model.invoke([HumanMessage("hi"), AIMessage("ok"), HumanMessage("next2")])
+        assert model.total_compactions == 0
+        assert model.skipped_compactions >= 1
+        assert skipped[0].reason == "insufficient-savings"
+
+        model.invoke([
+            HumanMessage("read file"),
+            AIMessage("", tool_calls=[{"id": "c1", "name": "read", "args": {}}]),
+            ToolMessage("T" * 20_000, tool_call_id="c1"),
+        ])
+        assert model.total_compactions == 1
+        last_input = state["bodies"][-1]["input"]
+        assert estimate_input_tokens(last_input) < 4_000
+        assert last_input[0]["type"] == "compaction"
+        assert any(m.get("role") == "system" and "CANARY-LC" in (m.get("content") or "") for m in last_input)
+        assert len(warnings) == 1
+        assert warnings[0].source == "post-compaction-reply"
+
+        # Async _agenerate pre-flight cliff guard
+        async def run_async_lc():
+            await model.ainvoke([
+                HumanMessage("read another file"),
+                AIMessage("", tool_calls=[{"id": "c2", "name": "read", "args": {}}]),
+                ToolMessage("U" * 20_000, tool_call_id="c2"),
+            ])
+            assert model.total_compactions == 2
+            assert estimate_input_tokens(state["bodies"][-1]["input"]) < 4_000
+
+        asyncio.run(run_async_lc())
+    print("OK: async and GrokLoopChatModel cliff-aware parity")
+
+
+def test_split_preflight_parallel_tool_calls_with_pending_count_1():
+    from grok_loop_kit import split_preflight_compaction
+
+    transcript = [
+        {"role": "user", "content": "u0"},
+        {"role": "assistant", "content": "a0"},
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "weather", "arguments": '{"city":"Tokyo"}'},
+        {"type": "function_call", "id": "fc_2", "call_id": "c2", "name": "weather", "arguments": '{"city":"Kyoto"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "18C sunny"},
+        {"type": "function_call_output", "call_id": "c2", "output": "20C clear"},
+    ]
+    head, tail = split_preflight_compaction(transcript, pending_count=1)
+    assert len(head) == 2
+    assert [item.get("call_id") or item.get("type") for item in tail] == [
+        "reasoning", "c1", "c2", "c1", "c2"
+    ]
+
+    # End-to-end GrokLoopChatModel head compaction preserves parallel tool call batch
+    with _with_langchain_stub() as (_SystemMessage, HumanMessage, AIMessage, ToolMessage):
+        import grok_loop_kit
+        GrokLoopChatModel = grok_loop_kit.GrokLoopChatModel
+
+        poster, state = make_mock_poster(token_estimate_usage=True, compaction_array=True)
+        model = GrokLoopChatModel(
+            cost_policy="cliff-aware",
+            cliff_tokens=4_000,
+            cliff_margin_tokens=400,
+            compact_every=50,
+            compact_at_tokens=50_000,
+            min_compacted_tokens=100,
+            poster=poster,
+        )
+        model.invoke([
+            HumanMessage("H" * 14_000),
+            AIMessage("A" * 2_000),
+            AIMessage("", tool_calls=[
+                {"id": "c1", "name": "weather", "args": {"city": "Tokyo"}},
+                {"id": "c2", "name": "weather", "args": {"city": "Kyoto"}},
+            ]),
+            ToolMessage("18C sunny", tool_call_id="c1"),
+            ToolMessage("20C clear", tool_call_id="c2"),
+        ])
+        assert model.total_compactions == 1
+        sent = state["bodies"][-1]["input"]
+        assert sent[0]["type"] == "compaction"
+        assert any(i.get("type") == "function_call" and i.get("call_id") == "c1" for i in sent)
+        assert any(i.get("type") == "function_call" and i.get("call_id") == "c2" for i in sent)
+        assert any(i.get("type") == "function_call_output" and i.get("call_id") == "c1" for i in sent)
+        assert any(i.get("type") == "function_call_output" and i.get("call_id") == "c2" for i in sent)
+    print("OK: parallel tool-call split preserves all call/output pairs")
+
+
+def test_invalid_cliff_aware_options():
+    for kwargs in [
+        {"cost_policy": "bogus"},
+        {"cliff_tokens": 0},
+        {"cliff_tokens": 1000, "cliff_margin_tokens": 1000},
+        {"recall_check_mode": "nope"},
+        {"max_pinned_invariant_chars": 20_000},
+    ]:
+        try:
+            GrokLoopClient("test-key", **kwargs)
+            raise AssertionError(f"expected ValueError for {kwargs}")
+        except ValueError:
+            pass
+    print("OK: invalid cliff-aware options rejected")
+
+
 def test_import_surface():
     from grok_loop_kit import AsyncGrokLoopClient as AGLC  # noqa: F401
     from grok_loop_kit import GrokLoopClient as GLC  # noqa: F401
@@ -747,6 +1233,13 @@ if __name__ == "__main__":
         test_langchain_chat_model_loop,
         test_stream_http_error_raises_runtime_error,
         test_real_langchain_core_if_installed,
+        test_cliff_aware_prevents_200k_crossing,
+        test_cliff_aware_huge_single_tool_output_and_head_pairing,
+        test_cliff_aware_premature_skip_and_worthwhile_compaction,
+        test_pinned_invariants_caps_survival_and_recall_warnings,
+        test_async_and_langchain_cliff_aware_parity,
+        test_split_preflight_parallel_tool_calls_with_pending_count_1,
+        test_invalid_cliff_aware_options,
     ]:
         fn()
     print("\nAll Python acceptance tests passed.")

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.3.0
+
+200k-cliff-aware dynamic compaction controller, pre-flight oversize guard, and capped plaintext pinned-invariant ledger across Node/TypeScript and Python.
+
+- **Opt-in `costPolicy: 'cliff-aware'` (`cost_policy="cliff-aware"` in Python)**:
+  - Keeps default `costPolicy: 'fixed'` behavior 100% backwards-compatible.
+  - **Pre-flight oversize guard**: estimates next-request input token size (including pending user messages, tool outputs, `instructions`, and `tools`) before calling `POST /v1/responses`. Forces compaction prior to crossing `cliffTokens - cliffMarginTokens` (default `200000 - 16000 = 184000`), preserving contiguous `function_call` + `function_call_output` + `reasoning` batches when head compaction fits and falling back to full compaction if a single large tool output or post-head transcript still meets or exceeds the threshold.
+  - **Premature-compaction skip**: skips schedule/budget compactions below the cliff when projected remaining input savings (`(currentTokens - estimatedRecordTokens) * remainingTurns`) do not exceed compaction cost (`currentTokens + estimatedRecordTokens * compactionOutputCostMultiplier`), tracking `skippedCompactions` and invoking `onCompactionSkip` (`on_compaction_skip`). Always compacts when near the cliff with remaining turns.
+- **Capped plaintext pinned-invariant ledger & recall verification**:
+  - Added `pinnedInvariants` (`pinned_invariants`) with strict caps (`maxPinnedInvariants` default `16`, `maxPinnedInvariantChars` default `2000`, hard ceiling `16000`) and runtime `setPinnedInvariants` (`set_pinned_invariants`).
+  - Re-attaches one canonical `[PINNED INVARIANTS - DO NOT DROP]` system ledger immediately after any verbatim `compaction` item across compaction boundaries without modifying `encrypted_content`.
+  - Added post-compaction recall verification (`recallCheckMode`: `'auto' | 'reply' | 'off'`, custom `recallVerifier`, and `onRecallWarning` / `on_recall_warning`).
+- **Full Node/TypeScript, Python, and LangChain/LangGraph parity**:
+  - Shared policy modules (`src/policy.ts` and `python/grok_loop_kit/policy.py`) wired into `GrokLoopClient`, `AsyncGrokLoopClient`, and both Node and Python `GrokLoopChatModel` adapters.
+  - Python `_build_responses_body` and `_post_compact` now pass snapshot copies (`list(input_items)`) so custom in-process posters receive immutable per-turn inputs.
+
 ## 1.2.0
 
 Grok 4.7 support, typed reasoning effort, and the Python LangChain/LangGraph adapter.
