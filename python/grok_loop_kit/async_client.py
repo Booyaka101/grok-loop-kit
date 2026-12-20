@@ -14,9 +14,10 @@ client per conversation.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from .client import CompletionWithMeta, GrokLoopClient, ReasoningEffort
+from .policy import CostPolicy
 
 
 class AsyncGrokLoopClient:
@@ -135,6 +136,29 @@ class AsyncGrokLoopClient:
     @property
     def total_compactions(self) -> int:
         return self._c.total_compactions
+
+    @property
+    def skipped_compactions(self) -> int:
+        return self._c.skipped_compactions
+
+    @property
+    def cost_policy(self) -> CostPolicy:
+        return self._c.cost_policy
+
+    @property
+    def cliff_tokens(self) -> int:
+        return self._c.cliff_tokens
+
+    @property
+    def cliff_margin_tokens(self) -> int:
+        return self._c.cliff_margin_tokens
+
+    @property
+    def pinned_invariants(self) -> List[str]:
+        return self._c.pinned_invariants
+
+    def set_pinned_invariants(self, invariants: Sequence[str]) -> None:
+        self._c.set_pinned_invariants(invariants)
 
     @property
     def accumulated_tokens(self) -> int:

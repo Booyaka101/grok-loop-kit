@@ -21,10 +21,16 @@ export function createMockServer(opts = {}) {
   // tokens/message) so the token-budget trigger can be exercised realistically;
   // magnitudes stay well under 8000 for the turn-count acceptance test. Tests can
   // pin fixed values via opts.inputTokens / opts.outputTokens.
-  const usageFor = (input) => ({
-    input: opts.inputTokens ?? 60 * (Array.isArray(input) ? input.length : 1),
-    output: opts.outputTokens ?? 30,
-  });
+  const usageFor = (input) => {
+    if (opts.tokenEstimateUsage) {
+      const est = Math.ceil(JSON.stringify(input).length / 4);
+      return { input: opts.inputTokens ?? est, output: opts.outputTokens ?? 30 };
+    }
+    return {
+      input: opts.inputTokens ?? 60 * (Array.isArray(input) ? input.length : 1),
+      output: opts.outputTokens ?? 30,
+    };
+  };
 
   const calls = { responses: 0, compact: 0, failed: 0 };
   /** Records: { path, input } for every accepted POST. */
@@ -81,6 +87,14 @@ export function createMockServer(opts = {}) {
               },
             ]
           : `[COMPACTED: ${n} turns condensed]`;
+        const compactInTok = opts.tokenEstimateUsage
+          ? Math.ceil(JSON.stringify(body.input).length / 4)
+          : n * 50;
+        const compactOutTok =
+          opts.compactionOutputTokens ??
+          (opts.tokenEstimateUsage
+            ? Math.max(200, Math.floor(compactInTok * 0.1))
+            : Math.max(8, Math.floor(n / 2)));
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -92,9 +106,9 @@ export function createMockServer(opts = {}) {
             // Doc semantics: input_tokens = pre-compaction conversation tokens,
             // output_tokens = compacted record size, dropped_message_count = folded msgs.
             usage: {
-              input_tokens: n * 50,
-              output_tokens: Math.max(8, Math.floor(n / 2)),
-              total_tokens: n * 50 + Math.max(8, Math.floor(n / 2)),
+              input_tokens: compactInTok,
+              output_tokens: compactOutTok,
+              total_tokens: compactInTok + compactOutTok,
               dropped_message_count: n,
             },
           }),
@@ -118,13 +132,18 @@ export function createMockServer(opts = {}) {
         const lastItem = body.input[body.input.length - 1];
         const wantToolCall = opts.emitToolCall && lastItem?.type !== 'function_call_output';
 
+        const replyText =
+          typeof opts.replyText === 'function'
+            ? opts.replyText(turn, body.input)
+            : opts.replyText ?? `Assistant reply #${turn} (context has ${body.input.length} messages).`;
+
         // Build the message item's content: refusal, or normal output_text.
         const messageContent = opts.emitRefusal
           ? [{ type: 'refusal', refusal: 'I cannot help with that.' }]
           : [
               {
                 type: 'output_text',
-                text: `Assistant reply #${turn} (context has ${body.input.length} messages).`,
+                text: replyText,
                 annotations: [],
               },
             ];

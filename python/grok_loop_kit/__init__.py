@@ -16,6 +16,21 @@ from .client import (
     extract_assistant_text,
     extract_compaction_text,
 )
+from .policy import (
+    PINNED_LEDGER_HEADER,
+    CompactionReason,
+    CompactionSkipEvent,
+    CompactionSkipReason,
+    CostPolicy,
+    RecallCheckContext,
+    RecallCheckMode,
+    RecallWarningEvent,
+    RecallWarningSource,
+    ensure_pinned_ledger,
+    estimate_input_tokens,
+    normalize_pinned_invariants,
+    render_pinned_ledger,
+)
 
 if TYPE_CHECKING:
     from .langchain import GrokLoopChatModel
@@ -25,11 +40,24 @@ __all__ = [
     "AsyncGrokLoopClient",
     "CompletionWithMeta",
     "CompactionEvent",
+    "CompactionReason",
+    "CompactionSkipEvent",
+    "CompactionSkipReason",
+    "CostPolicy",
     "GrokLoopKitMeta",
+    "PINNED_LEDGER_HEADER",
     "ReasoningEffort",
+    "RecallCheckContext",
+    "RecallCheckMode",
+    "RecallWarningEvent",
+    "RecallWarningSource",
     "build_compacted_transcript",
+    "ensure_pinned_ledger",
+    "estimate_input_tokens",
     "extract_assistant_text",
     "extract_compaction_text",
+    "normalize_pinned_invariants",
+    "render_pinned_ledger",
 ]
 
 if importlib.util.find_spec("langchain_core") is not None:

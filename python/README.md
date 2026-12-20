@@ -9,6 +9,9 @@ client = GrokLoopClient(
     api_key,
     compact_every=8,
     compact_at_tokens=8000,
+    cost_policy="cliff-aware",  # or "fixed" (default)
+    cliff_tokens=200_000,
+    pinned_invariants=["Never drop production tables"],
     model="grok-4.7",
     reasoning_effort="medium",
 )
