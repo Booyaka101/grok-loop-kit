@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1
+
+Release pipeline migration to npm and PyPI OIDC Trusted Publishing.
+
+- Published both the npm package (with SLSA provenance) and the PyPI package via GitHub Actions OIDC Trusted Publishing (`release.yml`), replacing long-lived registry tokens.
+
 ## 1.3.0
 
 200k-cliff-aware dynamic compaction controller, pre-flight oversize guard, and capped plaintext pinned-invariant ledger across Node/TypeScript and Python.
