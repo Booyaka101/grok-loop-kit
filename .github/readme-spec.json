@@ -1,0 +1,68 @@
+{
+  "title": "grok-loop-kit",
+  "repo_slug": "grok-loop-kit",
+  "category": "AGENT RUNTIME",
+  "meta_right": "v1.3.1 · TS + PYTHON · MIT",
+  "tagline": "Automatic Grok 4.7 context compaction for xAI Responses API agent loops across Node, Python, and LangGraph.",
+  "schematic": "media",
+  "status": "ok",
+  "metrics": [
+    ["VERSION", "v1.3.1"],
+    ["LIVE SAVING", "22% fewer input tok"],
+    ["DEFAULT MODEL", "grok-4.7 (500k ctx)"],
+    ["RUNTIMES", "Node 20+ · Py 3.9+"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "NPM PACKAGE"},
+    {"label": "RELEASE v1.3.1"}
+  ],
+  "pipeline": [
+    {
+      "title": "Append",
+      "lines": ["User + tool outputs", "Track rendered ctx"]
+    },
+    {
+      "title": "Pre-flight",
+      "lines": ["200k cliff guard", "Estimate next tokens"]
+    },
+    {
+      "title": "Responses API",
+      "lines": ["POST /v1/responses", "SSE or tool calls"]
+    },
+    {
+      "title": "Compact",
+      "accent": true,
+      "lines": ["/responses/compact", "Verbatim blob reuse"]
+    },
+    {
+      "title": "Ledger",
+      "lines": ["Pin invariant rules", "Recall check + state"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "GROK 4.7 / LIVE HARDTEST + DEFAULTS",
+    "rows": [
+      {"label": "20-turn input saved", "pct": 0.22, "value": "22% vs no compaction", "tone": "forest"},
+      {"label": "Sub-cliff rate tier", "pct": 0.50, "value": "$2/$6 vs $4/$12 / 1M", "tone": "accent"},
+      {"label": "Pre-flight cliff guard", "pct": 0.92, "value": "184k / 200k tokens", "tone": "accent"},
+      {"label": "Grok 4.7 context cap", "pct": 1.0, "value": "500k tokens", "tone": "neutral"}
+    ]
+  },
+  "demo": {
+    "title": "grok-loop-kit · bash",
+    "lines": [
+      {"kind": "cmd", "text": "node examples/basic.mjs"},
+      {"kind": "out", "text": "turn  1 | ctx msgs= 2 | compactions=0 | saved~0 tok"},
+      {"kind": "dim", "text": "..."},
+      {"kind": "accent", "text": "turn  8 | ctx msgs= 1 | compactions=1 | saved~792 tok  <-- COMPACTED (context reset)"},
+      {"kind": "accent", "text": "turn 16 | ctx msgs= 1 | compactions=2 | saved~1634 tok  <-- COMPACTED (context reset)"},
+      {"kind": "ok", "text": "turn 20 | ctx msgs= 9 | compactions=2 | saved~1634 tok"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "npm": "grok-loop-kit",
+    "pypi": "grok-loop-kit"
+  }
+}

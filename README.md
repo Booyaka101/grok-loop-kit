@@ -1,64 +1,71 @@
-# grok-loop-kit
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/banner-light.svg" />
+  <img alt="grok-loop-kit: Automatic Grok 4.7 context compaction for xAI Responses API agent loops across Node, Python, and LangGraph." src=".github/assets/banner-light.svg" width="100%" />
+</picture>
 
-**Automatic [Grok 4.7 context compaction](https://docs.x.ai/developers/advanced-api-usage/context-compaction) for xAI Responses API agent loops.**
+<p align="center">
+  <a href="#quick-start"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" />
+    <img alt="Quick Start" src=".github/assets/btn-1-light.svg" height="34" />
+  </picture></a>&nbsp;
+  <a href="https://www.npmjs.com/package/grok-loop-kit"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" />
+    <img alt="npm package" src=".github/assets/btn-2-light.svg" height="34" />
+  </picture></a>&nbsp;
+  <a href="https://github.com/Booyaka101/grok-loop-kit/releases/latest"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" />
+    <img alt="Release v1.3.1" src=".github/assets/btn-3-light.svg" height="34" />
+  </picture></a>
+</p>
 
-Long-running agents blow past the context window. xAI ships a compaction endpoint
-(`POST /v1/responses/compact`) that folds a transcript into a compact record, but
-you have to call it yourself on the right cadence. `grok-loop-kit` is a drop-in
-client that does it for you: it compacts **every N turns** or whenever accumulated
-tokens cross a budget, and hands back the same completion object plus a small
-bookkeeping field so you can see what it did.
+<p align="center">
+  <a href="https://github.com/Booyaka101/grok-loop-kit/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/grok-loop-kit/ci.yml?branch=main&style=flat-square&label=CI&labelColor=181816&color=1f6f4a" /></a>
+  <a href="https://github.com/Booyaka101/grok-loop-kit/actions/workflows/guards.yml"><img alt="Guards" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/grok-loop-kit/guards.yml?branch=main&style=flat-square&label=guards&labelColor=181816&color=5c5a54" /></a>
+  <a href="https://www.npmjs.com/package/grok-loop-kit"><img alt="npm" src="https://img.shields.io/npm/v/grok-loop-kit?style=flat-square&label=npm&labelColor=181816&color=c24d2c" /></a>
+  <a href="https://pypi.org/project/grok-loop-kit/"><img alt="PyPI" src="https://img.shields.io/pypi/v/grok-loop-kit?style=flat-square&label=pypi&labelColor=181816&color=1f6f4a" /></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&labelColor=181816" /></a>
+</p>
 
-Ships for **Node (CJS + ESM + types)** and **Python**, with **LangChain/LangGraph**
-chat-model adapters for both.
+<p align="center">
+  <a href="#quick-start">Quick Start</a>&nbsp;&middot;&nbsp;<a href="#pipeline">Pipeline</a>&nbsp;&middot;&nbsp;<a href="#telemetry">Telemetry</a>&nbsp;&middot;&nbsp;<a href="#usage">Usage</a>&nbsp;&middot;&nbsp;<a href="#reference">Reference</a>
+</p>
 
-> Requires your own xAI API key (BYOK). Grok 4.7 (`500k` context) is `$2 / $6` per 1M
-> input/output tokens under `200k` prompt tokens (`$4 / $12` at `>= 200k`). This repo
-> develops and tests entirely against a local mock, with **no key or spend needed to
-> build or run the tests.**
+Long-running agents blow past the context window. xAI ships a [Grok 4.7 context compaction](https://docs.x.ai/developers/advanced-api-usage/context-compaction) endpoint (`POST /v1/responses/compact`) that folds a transcript into a compact record, but you have to call it yourself on the right cadence. `grok-loop-kit` is a drop-in client that does it for you: it compacts **every N turns** or whenever accumulated tokens cross a budget, and hands back the same completion object plus a small bookkeeping field (`_grokLoopKit`) so you can see what it did. Ships for **Node (CJS + ESM + types)** and **Python**, with **LangChain/LangGraph** chat-model adapters for both.
 
----
+> Requires your own xAI API key (BYOK). Grok 4.7 (`500k` context) is `$2 / $6` per 1M input/output tokens under `200k` prompt tokens (`$4 / $12` at `>= 200k`). This repo develops and tests entirely against a local mock, with **no key or spend needed to build or run the tests.**
 
-## Install
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.svg" />
+  <img alt="Terminal replay of node examples/basic.mjs compacting at turns 8 and 16" src=".github/assets/demo-light.svg" width="100%" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-light.svg" width="100%" />
+</picture>
+
+## Quick Start
 
 ```bash
-npm install grok-loop-kit          # Node
-pip install grok-loop-kit          # Python (from ./python)
+npm install grok-loop-kit          # Node (CJS + ESM + types)
+pip install grok-loop-kit          # Python (from ./python, zero runtime deps)
 ```
 
-For the Node LangChain adapter, install `@langchain/core` (optional peer, `>=0.3 <2`).
-For LangGraph agents also install `@langchain/langgraph`:
+Optional LangChain / LangGraph peer and extra dependencies:
 
 ```bash
+# Node: @langchain/core (>=0.3 <2) and optional @langchain/langgraph
 npm install @langchain/core @langchain/langgraph
+
+# Python: installs langchain-core>=0.3
+pip install "grok-loop-kit[langchain]"
 ```
-
-For the Python LangChain/LangGraph adapter (`GrokLoopChatModel`), install the optional
-`langchain` extra (keeps the base Python package zero-dependency):
-
-```bash
-pip install "grok-loop-kit[langchain]"   # installs langchain-core>=0.3
-```
-
-## Feature matrix
-
-| | Node | Python |
-|---|---|---|
-| Auto-compaction (turns + token budget) | ✅ | ✅ |
-| Cliff-aware compaction + pre-flight oversize guard | ✅ | ✅ |
-| Capped pinned-invariant ledger + recall warning hook | ✅ | ✅ |
-| Verbatim `encrypted_content` reuse | ✅ | ✅ |
-| Tool-calling loop (`sendToolOutputs`) | ✅ | ✅ |
-| Streaming (SSE) | ✅ | ✅ |
-| Configurable `reasoning` effort (`low`/`medium`/`high`/`xhigh`) | ✅ | ✅ |
-| Retries + timeout + custom headers | ✅ | ✅ |
-| `onCompact` hook | ✅ | ✅ |
-| State persistence (`getState`/`loadState`) | ✅ | ✅ |
-| Per-call abort signal / `extraBody` | ✅ | ✅ (`extra_body`) |
-| asyncio client | — | ✅ (`AsyncGrokLoopClient`) |
-| LangChain / LangGraph adapter | ✅ | ✅ (`GrokLoopChatModel`) |
-
-## Node usage
 
 ```ts
 import { GrokLoopClient } from 'grok-loop-kit';
@@ -77,32 +84,76 @@ for (const turn of userTurns) {
 }
 ```
 
-Per-call options override the client default:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-light.svg" width="100%" />
+</picture>
 
-```ts
-await client.sendMessage('deep audit', tools, {
-  reasoning: { effort: 'xhigh' }, // or reasoningEffort: 'xhigh'
-});
+## Pipeline
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/pipeline-light.svg" />
+  <img alt="grok-loop-kit 5-stage compaction pipeline: Append, Pre-flight, Responses API, Compact, Ledger" src=".github/assets/pipeline-light.svg" width="100%" />
+</picture>
+
+On each `sendMessage(userContent, tools?)`, `grok-loop-kit` appends the user message to the rolling transcript, calls `POST /v1/responses` with current messages and tools, and when `turnCount % compactEvery === 0` or `accumulatedTokens > compactAtTokens` (the **current rendered context size**, per xAI guidance, not a running sum), calls `POST /v1/responses/compact`, rebuilds the transcript from the compaction result, and resets the counter.
+
+```diff
+- turn 8 raw input:  [msg 1, msg 2, ..., msg 16]          # growing linearly toward 200k cliff
++ turn 8 compacted:  [{ type: 'compaction', id, encrypted_content }, system(pinnedInvariants)]
 ```
 
-`sendMessage(userContent, tools?)`:
-1. appends the user message to the rolling transcript,
-2. calls `POST /v1/responses` with the current messages (+ any tools),
-3. if `turnCount % compactEvery === 0` **or** `accumulatedTokens > compactAtTokens`
-   (where `accumulatedTokens` is the **current rendered context size**, per xAI's
-   "compact when the rendered context is above a threshold" guidance, not a running
-   sum), calls `POST /v1/responses/compact`, rebuilds the transcript from the
-   compaction result, and resets the counter,
-4. returns the completion with an extra `_grokLoopKit` field.
+### Feature matrix
 
-### When does compaction actually save tokens?
+| Capability | Node | Python |
+| --- | :---: | :---: |
+| Auto-compaction (turns + token budget) | Yes | Yes |
+| Cliff-aware compaction + pre-flight oversize guard | Yes | Yes |
+| Capped pinned-invariant ledger + recall warning hook | Yes | Yes |
+| Verbatim `encrypted_content` reuse | Yes | Yes |
+| Tool-calling loop (`sendToolOutputs`) | Yes | Yes |
+| Streaming (SSE) | Yes | Yes |
+| Configurable `reasoning` effort (`low`/`medium`/`high`/`xhigh`) | Yes | Yes |
+| Retries + timeout + custom headers | Yes | Yes |
+| `onCompact` hook | Yes | Yes |
+| State persistence (`getState`/`loadState`) | Yes | Yes |
+| Per-call abort signal / `extraBody` | Yes | Yes (`extra_body`) |
+| asyncio client | No | Yes (`AsyncGrokLoopClient`) |
+| LangChain / LangGraph adapter | Yes | Yes (`GrokLoopChatModel`) |
 
-Compaction replaces the transcript with one dense `encrypted_content` record. That's
-a win **once the raw transcript outweighs the record**, meaning long conversations. With
-very short messages the record can cost more than the messages it replaced, so keep
-`compactAtTokens` at a realistic size (thousands, not hundreds). Measured on a live
-20-turn run with padded context: **22% fewer cumulative input tokens vs a
-never-compacting control, with identical recall** (see `scripts/hardtest-live.mjs`).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-light.svg" width="100%" />
+</picture>
+
+## Telemetry
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/metrics-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/metrics-light.svg" />
+  <img alt="grok-loop-kit telemetry: 22% input saved, $2/$6 vs $4/$12 rate tier, 184k/200k cliff guard, 500k context cap" src=".github/assets/metrics-light.svg" width="100%" />
+</picture>
+
+Compaction replaces the transcript with one dense `encrypted_content` record. That is a win **once the raw transcript outweighs the record**, meaning long conversations. With very short messages the record can cost more than the messages it replaced, so keep `compactAtTokens` at a realistic size (thousands, not hundreds). Measured on a live 20-turn run with padded context: **22% fewer cumulative input tokens vs a never-compacting control, with identical recall** (see `scripts/hardtest-live.mjs`).
+
+### What `_grokLoopKit` reports
+
+| Field | Meaning |
+| --- | --- |
+| `turnsSinceCompact` | Turns elapsed since the last compaction (`0` on a turn that just compacted) |
+| `estimatedTokensSaved` | Cumulative estimate of context tokens removed, from each compaction reply's `usage` (pre-compaction `input_tokens` minus compacted-record `output_tokens`). An idealized figure; the net on-wire saving also depends on later turns (see the hard-test's measured 22%). |
+| `totalCompactions` | Compactions performed over this client's lifetime |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-light.svg" width="100%" />
+</picture>
+
+## Usage
 
 ### Cliff-aware compaction (`costPolicy: 'cliff-aware'`)
 
@@ -139,19 +190,62 @@ const client = new GrokLoopClient(process.env.XAI_API_KEY!, {
 
 Both `costPolicy: 'cliff-aware'` and `pinnedInvariants` work identically in Python (`GrokLoopClient`, `AsyncGrokLoopClient`, and `GrokLoopChatModel`) and the Node `GrokLoopChatModel` adapter.
 
-### Correct compaction reuse (the important bit)
+### Python quick example
 
-The [xAI docs](https://docs.x.ai/developers/advanced-api-usage/context-compaction)
-require the compaction result to be fed back into the next request's `input`
-**verbatim**, as a `{ type: 'compaction', id, encrypted_content }` item, never
-modified. grok-loop-kit does exactly that. (A plain-string compaction reply, as
-some gateways and the bundled mock return, collapses to a single `user` message.)
-So this works unchanged against the real Grok 4.7 API, not just the mock.
+```python
+from grok_loop_kit import GrokLoopClient
 
-### Tool-calling loops
+client = GrokLoopClient(
+    api_key,
+    compact_every=8,
+    compact_at_tokens=8000,
+    cost_policy="cliff-aware",  # or "fixed" (default)
+    cliff_tokens=200_000,
+    pinned_invariants=["Never drop production tables"],
+    model="grok-4.7",
+    reasoning_effort="medium",  # "low" | "medium" | "high" | "xhigh"
+)
 
-Assistant output items (including `function_call`s) are preserved in the
-transcript verbatim, so tool continuations reference the right `call_id`s:
+res = client.send_message("hello", tools=None)
+print(res.output)           # raw output
+print(res["_grokLoopKit"])  # GrokLoopKitMeta(turnsSinceCompact=..., estimatedTokensSaved=..., totalCompactions=...)
+
+# Override reasoning effort per call
+res = client.send_message("verify edge cases", reasoning_effort="xhigh")
+
+# Tool loop
+res = client.send_message("weather in Tokyo?", tools=tools)
+for call in client.get_tool_calls(res.raw):
+    out = run_tool(call["name"], call["arguments"])
+    res = client.send_tool_outputs([{"call_id": call["call_id"], "output": out}], tools)
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-light.svg" width="100%" />
+</picture>
+
+## Reference
+
+<details>
+<summary><strong>Node API: overrides, tool loops, streaming, hooks, state, and LangGraph</strong></summary>
+
+Per-call options override the client default:
+
+```ts
+await client.sendMessage('deep audit', tools, {
+  reasoning: { effort: 'xhigh' }, // or reasoningEffort: 'xhigh'
+});
+```
+
+#### Correct compaction reuse
+
+The [xAI docs](https://docs.x.ai/developers/advanced-api-usage/context-compaction) require the compaction result to be fed back into the next request's `input` **verbatim**, as a `{ type: 'compaction', id, encrypted_content }` item, never modified. `grok-loop-kit` does exactly that. (A plain-string compaction reply, as some gateways and the bundled mock return, collapses to a single `user` message.) So this works unchanged against the real Grok 4.7 API, not just the mock.
+
+#### Tool-calling loops
+
+Assistant output items (including `function_call`s) are preserved in the transcript verbatim, so tool continuations reference the right `call_id`s:
 
 ```ts
 let res = await client.sendMessage('weather in Tokyo?', tools);
@@ -161,10 +255,9 @@ for (const call of client.getToolCalls(res)) {
 }
 ```
 
-`sendToolOutputs` counts as a turn and compacts on the same schedule. See
-`examples/tool-loop.mjs`.
+`sendToolOutputs` counts as a turn and compacts on the same schedule. See `examples/tool-loop.mjs`.
 
-### Streaming
+#### Streaming
 
 ```ts
 const res = await client.streamMessage('write a haiku', {
@@ -174,7 +267,7 @@ const res = await client.streamMessage('write a haiku', {
 // same schedule as sendMessage. See examples/streaming.mjs.
 ```
 
-### Resilience & hooks
+#### Resilience & hooks
 
 ```ts
 new GrokLoopClient(key, {
@@ -186,27 +279,15 @@ new GrokLoopClient(key, {
 });
 ```
 
-### Examples & scripts
+#### Examples & scripts
 
 - `examples/basic.mjs`: 20-turn loop, context flatlining
 - `examples/tool-loop.mjs`: tool-calling agent loop
 - `examples/streaming.mjs`: streamed tokens with compaction
 - `scripts/smoke-live.mjs`: LIVE smoke against real Grok (needs a funded key; spends < $0.01)
-- `scripts/hardtest-live.mjs`: LIVE adversarial test: needle-retention through 4 real
-  compactions, cost vs a no-compaction control, live tool round-trip, live streaming
+- `scripts/hardtest-live.mjs`: LIVE adversarial test: needle-retention through 4 real compactions, cost vs a no-compaction control, live tool round-trip, live streaming
 
-Sample output from `node examples/basic.mjs` against the bundled mock:
-
-```text
-turn  1 | ctx msgs= 2 | compactions=0 | saved~0 tok
-...
-turn  8 | ctx msgs= 1 | compactions=1 | saved~792 tok  <-- COMPACTED (context reset)
-...
-turn 16 | ctx msgs= 1 | compactions=2 | saved~1634 tok  <-- COMPACTED (context reset)
-turn 20 | ctx msgs= 9 | compactions=2 | saved~1634 tok
-```
-
-### State persistence (durable agents)
+#### State persistence (durable agents)
 
 Snapshot the loop and resume it later in another process, after a restart, per user:
 
@@ -220,12 +301,9 @@ await resumed.sendMessage('continue where we left off');
 // also: client.reset() to clear state and reuse the client
 ```
 
-### LangGraph / LangChain
+#### LangGraph / LangChain (`grok-loop-kit/langgraph`)
 
-`GrokLoopChatModel` is a first-class `BaseChatModel` you can drop in anywhere a LangChain
-chat model goes, including LangGraph's `createReactAgent`. Tool calls are parsed onto
-the returned `AIMessage.tool_calls`, and the incoming history is compacted when it's
-long or over the token budget.
+`GrokLoopChatModel` is a first-class `BaseChatModel` you can drop in anywhere a LangChain chat model goes, including LangGraph's `createReactAgent`. Tool calls are parsed onto the returned `AIMessage.tool_calls`, and the incoming history is compacted when it is long or over the token budget.
 
 ```ts
 import { GrokLoopChatModel } from 'grok-loop-kit/langgraph';
@@ -251,44 +329,12 @@ const out = await agent.invoke({ messages: [new HumanMessage('weather in Tokyo?'
 console.log(model.lastMeta); // { turnsSinceCompact, estimatedTokensSaved, totalCompactions }
 ```
 
-Because LangChain invokes a model with the **full history** each turn, the adapter
-compacts *that* history (a pure function of the incoming messages) rather than
-keeping a parallel transcript, so it never double-counts. Verified end-to-end
-against a real `createReactAgent` tool loop (see `test/langgraph-agent.test.mjs`).
-Extends `BaseChatModel` (not `ChatOpenAI`), so it never touches the OpenAI SDK and
-survives `bindTools`/`withConfig`. Works on `@langchain/core` 0.3 and 1.x.
+Because LangChain invokes a model with the **full history** each turn, the adapter compacts *that* history (a pure function of the incoming messages) rather than keeping a parallel transcript, so it never double-counts. Verified end-to-end against a real `createReactAgent` tool loop (see `test/langgraph-agent.test.mjs`). Extends `BaseChatModel` (not `ChatOpenAI`), so it never touches the OpenAI SDK and survives `bindTools`/`withConfig`. Works on `@langchain/core` 0.3 and 1.x.
 
-## Python usage
+</details>
 
-```python
-from grok_loop_kit import GrokLoopClient
-
-client = GrokLoopClient(
-    api_key,
-    compact_every=8,
-    compact_at_tokens=8000,
-    cost_policy="cliff-aware",  # or "fixed" (default)
-    cliff_tokens=200_000,
-    pinned_invariants=["Never drop production tables"],
-    model="grok-4.7",
-    reasoning_effort="medium",  # "low" | "medium" | "high" | "xhigh"
-)
-
-res = client.send_message("hello", tools=None)
-print(res.output)          # raw output
-print(res["_grokLoopKit"]) # GrokLoopKitMeta(turnsSinceCompact=..., estimatedTokensSaved=..., totalCompactions=...)
-
-# Override reasoning effort per call
-res = client.send_message("verify edge cases", reasoning_effort="xhigh")
-
-# Tool loop
-res = client.send_message("weather in Tokyo?", tools=tools)
-for call in client.get_tool_calls(res.raw):
-    out = run_tool(call["name"], call["arguments"])
-    res = client.send_tool_outputs([{"call_id": call["call_id"], "output": out}], tools)
-```
-
-Streaming and asyncio too:
+<details>
+<summary><strong>Python API: streaming, asyncio, and LangChain/LangGraph (GrokLoopChatModel)</strong></summary>
 
 ```python
 # sync streaming
@@ -301,13 +347,7 @@ res = await aclient.send_message("hello")
 await aclient.stream_message("stream this", on_token=print)
 ```
 
-### Python LangChain / LangGraph (`GrokLoopChatModel`)
-
-Install with `pip install "grok-loop-kit[langchain]"` (requires `langchain-core>=0.3`).
-`GrokLoopChatModel` subclasses `BaseChatModel`, converts `SystemMessage`, `HumanMessage`,
-`AIMessage` (including `tool_calls`), and `ToolMessage` items, normalizes Pydantic/LangChain/OpenAI
-tools to xAI's flat function shape via `bind_tools`, supports both sync `invoke` and async
-`ainvoke`, and populates `response_metadata["_grokLoopKit"]` and `usage_metadata`.
+Install the LangChain/LangGraph adapter with `pip install "grok-loop-kit[langchain]"` (requires `langchain-core>=0.3`). `GrokLoopChatModel` subclasses `BaseChatModel`, converts `SystemMessage`, `HumanMessage`, `AIMessage` (including `tool_calls`), and `ToolMessage` items, normalizes Pydantic/LangChain/OpenAI tools to xAI's flat function shape via `bind_tools`, supports both sync `invoke` and async `ainvoke`, and populates `response_metadata["_grokLoopKit"]` and `usage_metadata`.
 
 ```python
 from langchain_core.messages import HumanMessage, ToolMessage
@@ -333,38 +373,24 @@ print(r4.response_metadata["_grokLoopKit"])
 # {'turnsSinceCompact': 0, 'estimatedTokensSaved': 270, 'totalCompactions': 1}
 ```
 
-Same feature set as the Node client: verbatim compaction reuse, tool round-trips,
-streaming, retries (`max_retries`, `retry_base_ms`), `timeout`, custom `headers`,
-and an `on_compact` hook. Zero runtime dependencies on the base package (stdlib `urllib`);
-pass `poster=` / `stream_poster=` to inject a custom transport (used by the tests).
-Ships `py.typed`. Live smoke: `python python/smoke_live.py` (needs a funded key).
+Same feature set as the Node client: verbatim compaction reuse, tool round-trips, streaming, retries (`max_retries`, `retry_base_ms`), `timeout`, custom `headers`, and an `on_compact` hook. Zero runtime dependencies on the base package (stdlib `urllib`); pass `poster=` / `stream_poster=` to inject a custom transport (used by the tests). Ships `py.typed`. Live smoke: `python python/smoke_live.py` (needs a funded key).
 
-## Limitations
+</details>
 
-- Compaction shrinks a conversation that still fits inside Grok 4.7's `500k` context window.
-  It cannot rescue a request that has already exceeded `context_length_exceeded`.
-- Compaction `encrypted_content` blobs are opaque and scoped to the xAI team key that
-  created them. Do not modify or reuse them across teams.
-- `grok-4.7` accepts `reasoning_effort` values `"low"`, `"medium"`, `"high"` (API default),
-  and `"xhigh"`. Passing `"none"` is rejected on `grok-4.7` (only `grok-4.3` accepts `"none"`).
-- `GrokLoopChatModel` in Python does not override token-by-token `_stream`; calling `.stream()`
-  uses LangChain's built-in `_generate` single-chunk fallback. Use `GrokLoopClient.stream_message`
-  for live SSE token streaming.
+<details>
+<summary><strong>Limitations</strong></summary>
 
-## What `_grokLoopKit` reports
+- Compaction shrinks a conversation that still fits inside Grok 4.7's `500k` context window. It cannot rescue a request that has already exceeded `context_length_exceeded`.
+- Compaction `encrypted_content` blobs are opaque and scoped to the xAI team key that created them. Do not modify or reuse them across teams.
+- `grok-4.7` accepts `reasoning_effort` values `"low"`, `"medium"`, `"high"` (API default), and `"xhigh"`. Passing `"none"` is rejected on `grok-4.7` (only `grok-4.3` accepts `"none"`).
+- `GrokLoopChatModel` in Python does not override token-by-token `_stream`; calling `.stream()` uses LangChain's built-in `_generate` single-chunk fallback. Use `GrokLoopClient.stream_message` for live SSE token streaming.
 
-| field | meaning |
-|-------|---------|
-| `turnsSinceCompact` | turns elapsed since the last compaction (`0` on a turn that just compacted) |
-| `estimatedTokensSaved` | cumulative estimate of context tokens removed, from each compaction reply's `usage` (pre-compaction `input_tokens` - compacted-record `output_tokens`). An idealized figure; the net on-wire saving also depends on later turns (see the hard-test's measured 22%). |
-| `totalCompactions` | compactions performed over this client's lifetime |
+</details>
 
-## Develop & test
+<details>
+<summary><strong>Develop, test, and mock integration</strong></summary>
 
-Building from source requires Node 22 (22.18+), Node 24 (24.11+), or Node 26+
-for tsup 9.
-The published package still supports Node 20+, which CI tests after building
-with a supported toolchain.
+Building from source requires Node 22 (22.18+), Node 24 (24.11+), or Node 26+ for tsup 9. The published package still supports Node 20+, which CI tests after building with a supported toolchain (Node 20, 22, 24, 26; Python 3.9, 3.11, 3.12, 3.13, 3.14).
 
 ```bash
 npm install
@@ -377,14 +403,11 @@ cd python && python -m venv .venv && ./.venv/Scripts/python -m pip install -e .
 ./.venv/Scripts/python test_loop.py
 ```
 
-Everything runs against `test/mock-server.mjs`, a self-contained mock of xAI's
-`POST /v1/responses` and `POST /v1/responses/compact`.
+Everything runs against `test/mock-server.mjs`, a self-contained mock of xAI's `POST /v1/responses` and `POST /v1/responses/compact`.
 
-### Using it with the grokscope mock
+#### Using it with the grokscope mock
 
-This package ships its own hermetic mock. If you already run the grokscope mock and
-want it to answer `/v1/responses/compact` too, add this branch before its
-`/responses` handler:
+This package ships its own hermetic mock. If you already run the grokscope mock and want it to answer `/v1/responses/compact` too, add this branch before its `/responses` handler:
 
 ```js
 if (req.method === 'POST' && req.url?.endsWith('/responses/compact')) {
@@ -399,14 +422,18 @@ if (req.method === 'POST' && req.url?.endsWith('/responses/compact')) {
 }
 ```
 
-## First distribution step
+#### Distribution
 
-Publish to npm (`npm publish`, package name `grok-loop-kit`) and PyPI (`twine upload`,
-package name `grok-loop-kit`), then post a short before/after on X showing an agent
-loop's context size flatlining across 20 turns instead of growing linearly, tagging
-the xAI dev account. The one-liner hook: *"drop-in Grok 4.7 client for Node and
-Python (with LangGraph support) that keeps your agent's context flat on autopilot."*
+Published to npm (`grok-loop-kit`) and PyPI (`grok-loop-kit`) via OIDC trusted publishing in `.github/workflows/release.yml`.
+
+</details>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-light.svg" width="100%" />
+</picture>
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
