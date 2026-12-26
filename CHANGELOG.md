@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.2 - 2026-12-26
+
+- **Dependencies:** updated lockfile dev dependencies `@langchain/core` (`1.5.4 -> 1.5.6`), `@langchain/langgraph` (`1.7.8 -> 1.8.1`), and `@langchain/langgraph-sdk` (`1.17.1 -> 1.18.3`) (`#27`).
+- **Docs:** upgraded README to the Booyaka Instrument kit with telemetry workflow; synced `.github/readme-spec.json` and release button alt text to `v1.3.2`.
+- **Version sync:** bumped version to `1.3.2` across `package.json`, `package-lock.json`, `python/pyproject.toml`, and `python/grok_loop_kit/__init__.py`.
+
 ## 1.3.1
 
 Release pipeline migration to npm and PyPI OIDC Trusted Publishing.

@@ -18,7 +18,7 @@
   <a href="https://github.com/Booyaka101/grok-loop-kit/releases/latest"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" />
-    <img alt="Release v1.3.1" src=".github/assets/btn-3-light.svg" height="34" />
+    <img alt="Release v1.3.2" src=".github/assets/btn-3-light.svg" height="34" />
   </picture></a>
 </p>
 
