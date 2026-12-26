@@ -2,12 +2,12 @@
   "title": "grok-loop-kit",
   "repo_slug": "grok-loop-kit",
   "category": "AGENT RUNTIME",
-  "meta_right": "v1.3.1 · TS + PYTHON · MIT",
+  "meta_right": "v1.3.2 · TS + PYTHON · MIT",
   "tagline": "Automatic Grok 4.7 context compaction for xAI Responses API agent loops across Node, Python, and LangGraph.",
   "schematic": "media",
   "status": "ok",
   "metrics": [
-    ["VERSION", "v1.3.1"],
+    ["VERSION", "v1.3.2"],
     ["LIVE SAVING", "22% fewer input tok"],
     ["DEFAULT MODEL", "grok-4.7 (500k ctx)"],
     ["RUNTIMES", "Node 20+ · Py 3.9+"]
@@ -15,7 +15,7 @@
   "buttons": [
     {"label": "QUICK START", "primary": true},
     {"label": "NPM PACKAGE"},
-    {"label": "RELEASE v1.3.1"}
+    {"label": "RELEASE v1.3.2"}
   ],
   "pipeline": [
     {
