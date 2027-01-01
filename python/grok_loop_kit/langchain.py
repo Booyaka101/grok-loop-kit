@@ -444,7 +444,8 @@ class GrokLoopChatModel(BaseChatModel):
         raw_tools = kwargs.get("tools")
         tools = [_maybe_xai_tool(t) for t in raw_tools] if raw_tools else None
 
-        raw_base = [item for msg in messages for item in _message_to_input(msg)]
+        raw_items = [item for msg in messages for item in _message_to_input(msg)]
+        raw_base = _strip_ledger(raw_items) if policy.pinned_invariants else raw_items
         active_cache = self._lookup_prefix_cache(raw_base)
         effective_base = (
             [*active_cache[2], *raw_base[active_cache[0]:]]
@@ -707,12 +708,9 @@ class GrokLoopChatModel(BaseChatModel):
             "tot_tok": tot_tok,
         }
 
-    def _build_chat_result(
-        self, completion: Dict[str, Any], *, compacted_this_turn: bool = False
-    ) -> ChatResult:
-        out = self._finalize_completion(completion, compacted_this_turn=compacted_this_turn)
-        ai_kwargs: Dict[str, Any] = {
-            "content": out["text"],
+    def _message_kwargs(self, out: Dict[str, Any], content: str) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "content": content,
             "tool_calls": out["tool_calls"],
             "response_metadata": {"_grokLoopKit": out["meta_dict"], "usage": out["usage"]},
             "usage_metadata": {
@@ -722,9 +720,14 @@ class GrokLoopChatModel(BaseChatModel):
             },
         }
         if out["reasoning_items"]:
-            ai_kwargs["additional_kwargs"] = {"_grokReasoning": out["reasoning_items"]}
+            kwargs["additional_kwargs"] = {"_grokReasoning": out["reasoning_items"]}
+        return kwargs
 
-        message = AIMessage(**ai_kwargs)
+    def _build_chat_result(
+        self, completion: Dict[str, Any], *, compacted_this_turn: bool = False
+    ) -> ChatResult:
+        out = self._finalize_completion(completion, compacted_this_turn=compacted_this_turn)
+        message = AIMessage(**self._message_kwargs(out, out["text"]))
         usage = out["usage"]
         return ChatResult(
             generations=[ChatGeneration(message=message)],
@@ -743,19 +746,7 @@ class GrokLoopChatModel(BaseChatModel):
         self, completion: Dict[str, Any], *, compacted_this_turn: bool = False
     ) -> ChatGenerationChunk:
         out = self._finalize_completion(completion, compacted_this_turn=compacted_this_turn)
-        chunk_kwargs: Dict[str, Any] = {
-            "content": "",
-            "tool_calls": out["tool_calls"],
-            "response_metadata": {"_grokLoopKit": out["meta_dict"], "usage": out["usage"]},
-            "usage_metadata": {
-                "input_tokens": out["in_tok"],
-                "output_tokens": out["out_tok"],
-                "total_tokens": out["tot_tok"],
-            },
-        }
-        if out["reasoning_items"]:
-            chunk_kwargs["additional_kwargs"] = {"_grokReasoning": out["reasoning_items"]}
-        return ChatGenerationChunk(message=AIMessageChunk(**chunk_kwargs))
+        return ChatGenerationChunk(message=AIMessageChunk(**self._message_kwargs(out, "")))
 
     def _generate(
         self,

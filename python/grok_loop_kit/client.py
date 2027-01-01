@@ -457,9 +457,6 @@ class GrokLoopClient:
             tools,
             reasoning_effort=reasoning_effort,
             extra_body=extra_body,
-            execute_request=lambda: self._post_responses(
-                self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
-            ),
         )
 
     def send_tool_outputs(
@@ -481,9 +478,6 @@ class GrokLoopClient:
             tools,
             reasoning_effort=reasoning_effort,
             extra_body=extra_body,
-            execute_request=lambda: self._post_responses(
-                self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
-            ),
         )
 
     def stream_events(
@@ -728,15 +722,20 @@ class GrokLoopClient:
         *,
         reasoning_effort: Optional[ReasoningEffort] = None,
         extra_body: Optional[Dict[str, Any]] = None,
-        execute_request: Callable[[], Dict[str, Any]],
+        execute_request: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> CompletionWithMeta:
-        del extra_body
         validate_reasoning_effort(reasoning_effort, self.model)
         snapshot = self._capture_snapshot()
         try:
             self.messages.extend(pending_items)
             preflight_compacted = self._prepare_turn(pending_count, tools)
-            completion = execute_request()
+            completion = (
+                execute_request()
+                if execute_request is not None
+                else self._post_responses(
+                    self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+                )
+            )
             return self._finalize_turn(
                 completion, preflight_compacted=preflight_compacted, tools=tools
             )

@@ -258,8 +258,9 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     this.genCount += 1;
     this.turnsSinceCompact += 1;
     const tools = options?.tools?.map(maybeXai);
-    const rawBase = messages.flatMap(messageToInput);
     const hasInvariants = this.policy.pinnedInvariants.length > 0;
+    const rawItems = messages.flatMap(messageToInput);
+    const rawBase = hasInvariants ? stripLedger(rawItems) : rawItems;
 
     let activeCache = this.lookupPrefixCache(rawBase);
     let effectiveBase = activeCache

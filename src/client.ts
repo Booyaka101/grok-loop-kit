@@ -360,13 +360,7 @@ export class GrokLoopClient {
     tools?: Tool[],
     opts?: Omit<CallOptions, 'tools'>,
   ): Promise<CompletionWithMeta> {
-    return this.executeTurn(
-      [{ role: 'user', content: userContent }],
-      1,
-      tools,
-      opts,
-      () => this.postResponses(this.messages, tools, opts),
-    );
+    return this.executeTurn([{ role: 'user', content: userContent }], 1, tools, opts);
   }
 
   /**
@@ -383,13 +377,7 @@ export class GrokLoopClient {
       call_id: o.call_id,
       output: o.output,
     }));
-    return this.executeTurn(
-      pendingItems,
-      outputs.length,
-      tools,
-      opts,
-      () => this.postResponses(this.messages, tools, opts),
-    );
+    return this.executeTurn(pendingItems, outputs.length, tools, opts);
   }
 
   /** Clear all loop state (transcript and counters), keeping configuration. */
@@ -623,7 +611,7 @@ export class GrokLoopClient {
     pendingCount: number,
     tools: Tool[] | undefined,
     perCall: PerCall | undefined,
-    executeRequest: () => Promise<RawCompletion>,
+    executeRequest: () => Promise<RawCompletion> = () => this.postResponses(this.messages, tools, perCall),
   ): Promise<CompletionWithMeta> {
     resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort, this.model);
     const snapshot = this.captureSnapshot();

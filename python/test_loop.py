@@ -1256,7 +1256,6 @@ def test_reasoning_effort_none_allowed_on_non_47_models():
 
 def test_http_date_retry_after_and_extra_body_guards():
     import email.utils
-    import time as _time
     from datetime import datetime, timedelta, timezone
 
     poster, state = make_mock_poster()
@@ -1292,7 +1291,6 @@ def test_http_date_retry_after_and_extra_body_guards():
     sclient.stream_message("stream body check", extra_body={"stream": False})
     assert seen_bodies[0]["stream"] is True
     assert seen_bodies[0]["input"][-1]["content"] == "stream body check"
-    _ = _time
     print("OK: HTTP-date Retry-After, extra_body guards, and stream:True for custom stream_poster")
 
 
