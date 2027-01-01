@@ -18,7 +18,7 @@
   <a href="https://github.com/Booyaka101/grok-loop-kit/releases/latest"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" />
-    <img alt="Release v1.3.2" src=".github/assets/btn-3-light.svg" height="34" />
+    <img alt="Release v1.4.0" src=".github/assets/btn-3-light.svg" height="34" />
   </picture></a>
 </p>
 
@@ -115,13 +115,13 @@ On each `sendMessage(userContent, tools?)`, `grok-loop-kit` appends the user mes
 | Verbatim `encrypted_content` reuse | Yes | Yes |
 | Tool-calling loop (`sendToolOutputs`) | Yes | Yes |
 | Streaming (SSE) | Yes | Yes |
-| Configurable `reasoning` effort (`low`/`medium`/`high`/`xhigh`) | Yes | Yes |
+| Configurable `reasoning` effort (`low`/`medium`/`high`/`xhigh`; `none` on non-`grok-4.7`) | Yes | Yes |
 | Retries + timeout + custom headers | Yes | Yes |
 | `onCompact` hook | Yes | Yes |
 | State persistence (`getState`/`loadState`) | Yes | Yes |
 | Per-call abort signal / `extraBody` | Yes | Yes (`extra_body`) |
 | asyncio client | No | Yes (`AsyncGrokLoopClient`) |
-| LangChain / LangGraph adapter | Yes | Yes (`GrokLoopChatModel`) |
+| LangChain / LangGraph adapter (streaming + prefix cache) | Yes | Yes (`GrokLoopChatModel`) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
@@ -382,8 +382,8 @@ Same feature set as the Node client: verbatim compaction reuse, tool round-trips
 
 - Compaction shrinks a conversation that still fits inside Grok 4.7's `500k` context window. It cannot rescue a request that has already exceeded `context_length_exceeded`.
 - Compaction `encrypted_content` blobs are opaque and scoped to the xAI team key that created them. Do not modify or reuse them across teams.
-- `grok-4.7` accepts `reasoning_effort` values `"low"`, `"medium"`, `"high"` (API default), and `"xhigh"`. Passing `"none"` is rejected on `grok-4.7` (only `grok-4.3` accepts `"none"`).
-- `GrokLoopChatModel` in Python does not override token-by-token `_stream`; calling `.stream()` uses LangChain's built-in `_generate` single-chunk fallback. Use `GrokLoopClient.stream_message` for live SSE token streaming.
+- `grok-4.7` accepts `reasoning_effort` values `"low"`, `"medium"`, `"high"` (API default), and `"xhigh"`. Passing `"none"` is rejected on `grok-4.7` (and `grok-4.7-*`), and allowed when targeting other models such as `grok-4.3`.
+- `GrokLoopChatModel` caches compacted history prefixes by canonical SHA-256 hash so consecutive turns over budget reuse the encrypted compaction record until the history diverges. Both TypeScript (`_streamResponseChunks`) and Python (`_stream` / `_astream`) stream tokens incrementally from SSE events.
 
 </details>
 
