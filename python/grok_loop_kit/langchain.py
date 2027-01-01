@@ -11,15 +11,17 @@ returned ``AIMessage``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import threading
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 try:
     from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
-    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
     from langchain_core.utils.function_calling import convert_to_openai_tool
 except ImportError as exc:
     raise ImportError(
@@ -52,6 +54,7 @@ from .client import (
     InputItem,
     Poster,
     ReasoningEffort,
+    StreamEventAccumulator,
     Tool,
     build_compacted_transcript,
     extract_assistant_text,
@@ -80,9 +83,22 @@ from .policy import (
     estimate_input_tokens,
     evaluate_post_turn_compaction,
     evaluate_preflight_compaction,
+    is_pinned_ledger_item,
     resolve_policy_config,
     split_preflight_compaction,
 )
+
+MAX_PREFIX_CACHE_ENTRIES = 8
+_STREAM_DONE = object()
+
+
+def _hash_items(items: Sequence[InputItem]) -> str:
+    canonical = json.dumps(list(items), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _strip_ledger(items: Sequence[InputItem]) -> List[InputItem]:
+    return [item for item in items if not is_pinned_ledger_item(item)]
 
 if TYPE_CHECKING:
     from langchain_core.callbacks import (
@@ -262,6 +278,7 @@ class GrokLoopChatModel(BaseChatModel):
     _policy: Optional[ResolvedPolicyConfig] = PrivateAttr(default=None)
     _engine: Optional[GrokLoopClient] = PrivateAttr(default=None)
     _async_engine: Optional[AsyncGrokLoopClient] = PrivateAttr(default=None)
+    _prefix_cache: List[Tuple[int, str, List[InputItem]]] = PrivateAttr(default_factory=list)
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -367,6 +384,43 @@ class GrokLoopChatModel(BaseChatModel):
             bind_kwargs["tool_choice"] = tool_choice
         return self.bind(tools=formatted, **bind_kwargs)
 
+    def _lookup_prefix_cache(
+        self, base_input: Sequence[InputItem]
+    ) -> Optional[Tuple[int, str, List[InputItem]]]:
+        for entry in reversed(getattr(self, "_prefix_cache", None) or []):
+            prefix_len, prefix_hash, _ = entry
+            if len(base_input) >= prefix_len and _hash_items(base_input[:prefix_len]) == prefix_hash:
+                return entry
+        return None
+
+    def _record_prefix_cache(
+        self, raw_prefix: Sequence[InputItem], compacted_items: Sequence[InputItem]
+    ) -> None:
+        if not raw_prefix or not compacted_items:
+            return
+        prefix_hash = _hash_items(raw_prefix)
+        cache = [e for e in (getattr(self, "_prefix_cache", None) or []) if e[1] != prefix_hash]
+        cache.append((len(raw_prefix), prefix_hash, list(compacted_items)))
+        if len(cache) > MAX_PREFIX_CACHE_ENTRIES:
+            cache = cache[-MAX_PREFIX_CACHE_ENTRIES:]
+        self._prefix_cache = cache
+
+    def _map_head_to_raw_prefix(
+        self,
+        to_compact: Sequence[InputItem],
+        raw_base: List[InputItem],
+        active_cache: Optional[Tuple[int, str, List[InputItem]]],
+        has_invariants: bool,
+    ) -> Optional[List[InputItem]]:
+        compact_base = _strip_ledger(to_compact) if has_invariants else list(to_compact)
+        if active_cache is None:
+            return compact_base if compact_base else None
+        prefix_len, _, compacted_items = active_cache
+        if len(compact_base) < len(compacted_items):
+            return None
+        end = prefix_len + (len(compact_base) - len(compacted_items))
+        return raw_base[:end] if end <= len(raw_base) else None
+
     def _prepare_turn(
         self, messages: List[BaseMessage], kwargs: Dict[str, Any]
     ) -> Tuple[
@@ -375,12 +429,14 @@ class GrokLoopChatModel(BaseChatModel):
         Optional[List[Tool]],
         Optional[ReasoningEffort],
         Optional[Dict[str, Any]],
+        List[InputItem],
+        Optional[Tuple[int, str, List[InputItem]]],
     ]:
         reasoning = kwargs.get("reasoning")
         effort = kwargs.get("reasoning_effort")
         if effort is None and isinstance(reasoning, Mapping):
             effort = reasoning.get("effort")
-        validated_effort = validate_reasoning_effort(effort)
+        validated_effort = validate_reasoning_effort(effort, self.engine.model)
 
         self._gen_count += 1
         self._turns_since_compact += 1
@@ -388,9 +444,18 @@ class GrokLoopChatModel(BaseChatModel):
         raw_tools = kwargs.get("tools")
         tools = [_maybe_xai_tool(t) for t in raw_tools] if raw_tools else None
 
-        input_items = [item for msg in messages for item in _message_to_input(msg)]
-        if policy.pinned_invariants:
-            input_items = ensure_pinned_ledger(input_items, policy.pinned_invariants)
+        raw_base = [item for msg in messages for item in _message_to_input(msg)]
+        active_cache = self._lookup_prefix_cache(raw_base)
+        effective_base = (
+            [*active_cache[2], *raw_base[active_cache[0]:]]
+            if active_cache is not None
+            else raw_base
+        )
+        input_items = (
+            ensure_pinned_ledger(effective_base, policy.pinned_invariants)
+            if policy.pinned_invariants
+            else effective_base
+        )
 
         compact_plan: Optional[
             Tuple[List[InputItem], List[InputItem], CompactionReason, Optional[int], bool]
@@ -454,14 +519,26 @@ class GrokLoopChatModel(BaseChatModel):
             over_budget = estimate_input_tokens(input_items) > self.compact_at_tokens
             on_schedule = self._gen_count % self.compact_every == 0
             if len(input_items) > 1 and (on_schedule or over_budget):
-                reason: CompactionReason = "budget" if (over_budget and not on_schedule) else "schedule"
-                compact_plan = (input_items[:-1], input_items[-1:], reason, None, False)
+                head, tail = split_preflight_compaction(input_items, 1)
+                if head:
+                    reason: CompactionReason = (
+                        "budget" if (over_budget and not on_schedule) else "schedule"
+                    )
+                    compact_plan = (head, tail, reason, None, False)
 
         extra_body: Dict[str, Any] = dict(kwargs.get("extra_body") or {})
         if kwargs.get("tool_choice") is not None:
             extra_body["tool_choice"] = kwargs["tool_choice"]
 
-        return input_items, compact_plan, tools, validated_effort, (extra_body or None)
+        return (
+            input_items,
+            compact_plan,
+            tools,
+            validated_effort,
+            (extra_body or None),
+            raw_base,
+            active_cache,
+        )
 
     def _apply_compaction(
         self,
@@ -470,9 +547,11 @@ class GrokLoopChatModel(BaseChatModel):
         tail: List[InputItem],
         reason: CompactionReason = "schedule",
         projected_input_tokens: Optional[int] = None,
-    ) -> List[InputItem]:
+        cache_raw_prefix: Optional[Sequence[InputItem]] = None,
+    ) -> Tuple[List[InputItem], List[InputItem]]:
         policy = self._resolved_policy
         next_compactions = self.total_compactions + 1
+        compacted_items = build_compacted_transcript(compaction)
         outcome = apply_compaction_outcome(
             compaction=compaction,
             to_compact=to_compact,
@@ -482,12 +561,14 @@ class GrokLoopChatModel(BaseChatModel):
             policy=policy,
             at_turn=self._gen_count,
             total_compactions=next_compactions,
-            build_transcript=build_compacted_transcript,
+            build_transcript=lambda _c: compacted_items,
         )
         self.estimated_tokens_saved += outcome.tokens_saved
         self._observed_compaction_ratio = outcome.observed_compaction_ratio
         self.total_compactions = next_compactions
         self._turns_since_compact = 0
+        if cache_raw_prefix:
+            self._record_prefix_cache(cache_raw_prefix, compacted_items)
         if outcome.recall_warning and self.on_recall_warning:
             self.on_recall_warning(outcome.recall_warning)
 
@@ -503,7 +584,7 @@ class GrokLoopChatModel(BaseChatModel):
                     projectedInputTokens=projected_input_tokens,
                 )
             )
-        return outcome.messages
+        return outcome.messages, compacted_items
 
     def _preflight_fallback_tokens(
         self,
@@ -516,9 +597,57 @@ class GrokLoopChatModel(BaseChatModel):
         projected = estimate_input_tokens(input_items, self.instructions, tools)
         return projected if projected >= self._resolved_policy.cliff_threshold else None
 
-    def _build_chat_result(
+    def _prepare_request(
+        self, messages: List[BaseMessage], kwargs: Dict[str, Any]
+    ) -> Tuple[
+        List[InputItem],
+        Optional[List[Tool]],
+        Optional[ReasoningEffort],
+        Optional[Dict[str, Any]],
+        bool,
+    ]:
+        (
+            input_items,
+            compact_plan,
+            tools,
+            effort,
+            extra_body,
+            raw_base,
+            active_cache,
+        ) = self._prepare_turn(messages, kwargs)
+        has_invariants = bool(self._resolved_policy.pinned_invariants)
+
+        if compact_plan is not None:
+            to_compact, tail, reason, projected, check_fallback = compact_plan
+            raw_prefix = self._map_head_to_raw_prefix(
+                to_compact, raw_base, active_cache, has_invariants
+            )
+            compaction = self.engine.compact_input(to_compact)
+            input_items, compacted_items = self._apply_compaction(
+                compaction, to_compact, tail, reason, projected, cache_raw_prefix=raw_prefix
+            )
+            if raw_prefix:
+                active_cache = (len(raw_prefix), _hash_items(raw_prefix), compacted_items)
+            fallback_tok = self._preflight_fallback_tokens(check_fallback, input_items, tools)
+            if fallback_tok is not None:
+                fallback_prefix = self._map_head_to_raw_prefix(
+                    input_items, raw_base, active_cache, has_invariants
+                )
+                compaction = self.engine.compact_input(input_items)
+                input_items, _ = self._apply_compaction(
+                    compaction,
+                    input_items,
+                    [],
+                    "cliff-preflight",
+                    fallback_tok,
+                    cache_raw_prefix=fallback_prefix,
+                )
+
+        return input_items, tools, effort, extra_body, compact_plan is not None
+
+    def _finalize_completion(
         self, completion: Dict[str, Any], *, compacted_this_turn: bool = False
-    ) -> ChatResult:
+    ) -> Dict[str, Any]:
         text = extract_assistant_text(completion)
         policy = self._resolved_policy
         if compacted_this_turn and policy.pinned_invariants:
@@ -560,34 +689,73 @@ class GrokLoopChatModel(BaseChatModel):
         usage = completion.get("usage") or {}
         in_tok = int(usage.get("input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
-        tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+        raw_total = usage.get("total_tokens")
+        tot_tok = (
+            int(raw_total)
+            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+            else (in_tok + out_tok)
+        )
 
-        ai_kwargs: Dict[str, Any] = {
-            "content": text,
+        return {
+            "text": text,
             "tool_calls": tool_calls,
-            "response_metadata": {"_grokLoopKit": meta_dict, "usage": usage},
+            "reasoning_items": reasoning_items,
+            "meta_dict": meta_dict,
+            "usage": usage,
+            "in_tok": in_tok,
+            "out_tok": out_tok,
+            "tot_tok": tot_tok,
+        }
+
+    def _build_chat_result(
+        self, completion: Dict[str, Any], *, compacted_this_turn: bool = False
+    ) -> ChatResult:
+        out = self._finalize_completion(completion, compacted_this_turn=compacted_this_turn)
+        ai_kwargs: Dict[str, Any] = {
+            "content": out["text"],
+            "tool_calls": out["tool_calls"],
+            "response_metadata": {"_grokLoopKit": out["meta_dict"], "usage": out["usage"]},
             "usage_metadata": {
-                "input_tokens": in_tok,
-                "output_tokens": out_tok,
-                "total_tokens": tot_tok,
+                "input_tokens": out["in_tok"],
+                "output_tokens": out["out_tok"],
+                "total_tokens": out["tot_tok"],
             },
         }
-        if reasoning_items:
-            ai_kwargs["additional_kwargs"] = {"_grokReasoning": reasoning_items}
+        if out["reasoning_items"]:
+            ai_kwargs["additional_kwargs"] = {"_grokReasoning": out["reasoning_items"]}
 
         message = AIMessage(**ai_kwargs)
+        usage = out["usage"]
         return ChatResult(
             generations=[ChatGeneration(message=message)],
             llm_output={
                 "token_usage": {
                     "prompt_tokens": usage.get("input_tokens"),
                     "completion_tokens": usage.get("output_tokens"),
-                    "total_tokens": usage.get("total_tokens"),
+                    "total_tokens": usage.get("total_tokens", out["tot_tok"]),
                 },
                 "model_name": completion.get("model") or self.model,
-                "_grokLoopKit": meta_dict,
+                "_grokLoopKit": out["meta_dict"],
             },
         )
+
+    def _build_final_chunk(
+        self, completion: Dict[str, Any], *, compacted_this_turn: bool = False
+    ) -> ChatGenerationChunk:
+        out = self._finalize_completion(completion, compacted_this_turn=compacted_this_turn)
+        chunk_kwargs: Dict[str, Any] = {
+            "content": "",
+            "tool_calls": out["tool_calls"],
+            "response_metadata": {"_grokLoopKit": out["meta_dict"], "usage": out["usage"]},
+            "usage_metadata": {
+                "input_tokens": out["in_tok"],
+                "output_tokens": out["out_tok"],
+                "total_tokens": out["tot_tok"],
+            },
+        }
+        if out["reasoning_items"]:
+            chunk_kwargs["additional_kwargs"] = {"_grokReasoning": out["reasoning_items"]}
+        return ChatGenerationChunk(message=AIMessageChunk(**chunk_kwargs))
 
     def _generate(
         self,
@@ -596,23 +764,12 @@ class GrokLoopChatModel(BaseChatModel):
         run_manager: Optional[CallbackManagerForLLMRun] = None,
         **kwargs: Any,
     ) -> ChatResult:
-        del stop  # Reasoning models on xAI Responses API reject/ignore stop sequences.
-        input_items, compact_plan, tools, effort, extra_body = self._prepare_turn(messages, kwargs)
-        if compact_plan is not None:
-            to_compact, tail, reason, projected, check_fallback = compact_plan
-            compaction = self.engine.compact_input(to_compact)
-            input_items = self._apply_compaction(compaction, to_compact, tail, reason, projected)
-            fallback_tok = self._preflight_fallback_tokens(check_fallback, input_items, tools)
-            if fallback_tok is not None:
-                compaction = self.engine.compact_input(input_items)
-                input_items = self._apply_compaction(
-                    compaction, input_items, [], "cliff-preflight", fallback_tok
-                )
-
+        del stop, run_manager  # Reasoning models on xAI Responses API reject/ignore stop sequences.
+        input_items, tools, effort, extra_body, compacted = self._prepare_request(messages, kwargs)
         completion = self.engine.create_response(
             input_items, tools=tools, reasoning_effort=effort, extra_body=extra_body
         )
-        return self._build_chat_result(completion, compacted_this_turn=compact_plan is not None)
+        return self._build_chat_result(completion, compacted_this_turn=compacted)
 
     async def _agenerate(
         self,
@@ -623,3 +780,69 @@ class GrokLoopChatModel(BaseChatModel):
     ) -> ChatResult:
         del run_manager
         return await asyncio.to_thread(self._generate, messages, stop, None, **kwargs)
+
+    def _stream(
+        self,
+        messages: List[BaseMessage],
+        stop: Optional[List[str]] = None,
+        run_manager: Optional[CallbackManagerForLLMRun] = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        del stop
+        input_items, tools, effort, extra_body, compacted = self._prepare_request(messages, kwargs)
+        acc = StreamEventAccumulator(self.engine.model)
+        for ev in self.engine.stream_events(
+            input_items, tools=tools, reasoning_effort=effort, extra_body=extra_body
+        ):
+            delta = acc.handle(ev)
+            if delta is not None:
+                chunk = ChatGenerationChunk(message=AIMessageChunk(content=delta))
+                yield chunk
+                if run_manager and hasattr(run_manager, "on_llm_new_token"):
+                    run_manager.on_llm_new_token(delta)
+        yield self._build_final_chunk(acc.to_completion(), compacted_this_turn=compacted)
+
+    async def _astream(
+        self,
+        messages: List[BaseMessage],
+        stop: Optional[List[str]] = None,
+        run_manager: Optional[AsyncCallbackManagerForLLMRun] = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        del stop
+        input_items, tools, effort, extra_body, compacted = await asyncio.to_thread(
+            self._prepare_request, messages, kwargs
+        )
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def _put(kind: str, payload: Any) -> None:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
+
+        def _worker() -> None:
+            try:
+                for ev in self.engine.stream_events(
+                    input_items, tools=tools, reasoning_effort=effort, extra_body=extra_body
+                ):
+                    _put("ev", ev)
+            except Exception as exc:
+                _put("err", exc)
+            finally:
+                _put("done", _STREAM_DONE)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        acc = StreamEventAccumulator(self.engine.model)
+        while True:
+            kind, payload = await queue.get()
+            if kind == "err":
+                raise payload
+            if kind == "done":
+                break
+            delta = acc.handle(payload)
+            if delta is not None:
+                yield ChatGenerationChunk(message=AIMessageChunk(content=delta))
+                if run_manager and hasattr(run_manager, "on_llm_new_token"):
+                    await run_manager.on_llm_new_token(delta)
+        yield self._build_final_chunk(acc.to_completion(), compacted_this_turn=compacted)

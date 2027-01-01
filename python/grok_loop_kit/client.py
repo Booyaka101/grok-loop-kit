@@ -13,13 +13,16 @@ Docs:
 
 from __future__ import annotations
 
+import codecs
+import email.utils
 import json
 import math
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence
 
 from .policy import (
     DEFAULT_CLIFF_TOKENS,
@@ -50,9 +53,10 @@ from .policy import (
 
 InputItem = Dict[str, Any]
 Tool = Dict[str, Any]
-ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
 
-VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+BASE_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+PROTECTED_BODY_KEYS = frozenset({"input", "stream"})
 
 DEFAULT_COMPACT_EVERY = 8
 DEFAULT_COMPACT_AT_TOKENS = 8000
@@ -63,16 +67,169 @@ DEFAULT_RETRY_BASE_MS = 500
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
-def validate_reasoning_effort(effort: Optional[str]) -> Optional[ReasoningEffort]:
-    """Validate optional reasoning effort against Grok 4.7 supported values."""
+def _is_grok_47_model(model: str) -> bool:
+    normalized = model.strip().lower()
+    return normalized == "grok-4.7" or normalized.startswith("grok-4.7-")
+
+
+def validate_reasoning_effort(
+    effort: Optional[str], model: str = DEFAULT_MODEL
+) -> Optional[ReasoningEffort]:
+    """Validate optional reasoning effort against the target model's supported values."""
     if effort is None:
         return None
-    if not isinstance(effort, str) or effort not in VALID_REASONING_EFFORTS:
+    allow_none = not _is_grok_47_model(model)
+    valid = isinstance(effort, str) and (
+        effort in BASE_REASONING_EFFORTS or (allow_none and effort == "none")
+    )
+    if not valid:
+        expected = "none, low, medium, high, xhigh" if allow_none else "low, medium, high, xhigh"
         raise ValueError(
-            f"grok-loop-kit: invalid reasoning_effort {effort!r}; "
-            "expected one of low, medium, high, xhigh"
+            f"grok-loop-kit: invalid reasoning_effort {effort!r} for model {model!r}; "
+            f"expected one of {expected}"
         )
     return effort  # type: ignore[return-value]
+
+
+def _normalize_sse_chunk(raw: str, *, flush: bool) -> str:
+    with_crlf = raw.replace("\r\n", "\n")
+    if flush:
+        return with_crlf.replace("\r", "\n")
+    if with_crlf.endswith("\r"):
+        return with_crlf[:-1].replace("\r", "\n") + "\r"
+    return with_crlf.replace("\r", "\n")
+
+
+def _extract_sse_block_data(block: str) -> Optional[str]:
+    data_lines: List[str] = []
+    for line in block.split("\n"):
+        if line.startswith("data:"):
+            raw = line[5:]
+            data_lines.append(raw[1:] if raw.startswith(" ") else raw)
+    if not data_lines:
+        return None
+    payload = "\n".join(data_lines).strip()
+    if not payload or payload == "[DONE]":
+        return None
+    return payload
+
+
+def _parse_sse_block(block: str) -> Optional[Dict[str, Any]]:
+    payload = _extract_sse_block_data(block)
+    if not payload:
+        return None
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def iter_sse_events(chunks: Iterable[bytes]) -> Iterator[Dict[str, Any]]:
+    """Decode raw SSE byte chunks (UTF-8 replace, CRLF-safe, EOF flush) into event dicts."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    for raw in chunks:
+        buf = _normalize_sse_chunk(buf + decoder.decode(raw, final=False), flush=False)
+        blocks = buf.split("\n\n")
+        buf = blocks.pop()
+        for block in blocks:
+            ev = _parse_sse_block(block)
+            if ev is not None:
+                yield ev
+    buf = _normalize_sse_chunk(buf + decoder.decode(b"", final=True), flush=True)
+    for block in buf.split("\n\n"):
+        ev = _parse_sse_block(block)
+        if ev is not None:
+            yield ev
+
+
+def _format_stream_error(label: str, ev: Mapping[str, Any]) -> str:
+    response = ev.get("response") if isinstance(ev.get("response"), Mapping) else None
+    err_obj = ev.get("error") if ev.get("error") is not None else (response.get("error") if response else None)
+    incomplete = response.get("incomplete_details") if response and isinstance(response.get("incomplete_details"), Mapping) else None
+    parts: List[str] = []
+    if isinstance(err_obj, str) and err_obj:
+        parts.append(err_obj)
+    elif isinstance(err_obj, Mapping):
+        if isinstance(err_obj.get("code"), str) and err_obj["code"]:
+            parts.append(err_obj["code"])
+        if isinstance(err_obj.get("message"), str) and err_obj["message"]:
+            parts.append(err_obj["message"])
+    msg = ev.get("message")
+    if isinstance(msg, str) and msg and msg not in parts:
+        parts.append(msg)
+    if incomplete and isinstance(incomplete.get("reason"), str) and incomplete["reason"]:
+        parts.append(f"reason={incomplete['reason']}")
+    detail = f": {' - '.join(parts)}" if parts else ""
+    return f"grok-loop-kit: SSE stream {label}{detail}"
+
+
+class StreamEventAccumulator:
+    """Stateful SSE event reducer shared by GrokLoopClient and GrokLoopChatModel."""
+
+    def __init__(self, model: str) -> None:
+        self._model = model
+        self._text_parts: List[str] = []
+        self._items_by_key: Dict[str, Dict[str, Any]] = {}
+        self._item_order: List[str] = []
+        self._final: Optional[Dict[str, Any]] = None
+
+    def handle(self, ev: Mapping[str, Any]) -> Optional[str]:
+        t = ev.get("type") if isinstance(ev.get("type"), str) else ""
+        if t.endswith("output_text.delta") and isinstance(ev.get("delta"), str):
+            self._text_parts.append(ev["delta"])
+            return ev["delta"]
+        if t == "response.completed" and ev.get("response"):
+            self._final = dict(ev["response"])
+            return None
+        if t in ("response.failed", "response.incomplete", "error"):
+            raise RuntimeError(_format_stream_error(t, ev))
+        if t in ("response.output_item.added", "response.output_item.done"):
+            item = ev.get("item")
+            if isinstance(item, Mapping) and item.get("type") in ("function_call", "reasoning"):
+                key = self._item_key(ev, item)
+                if key not in self._items_by_key:
+                    self._item_order.append(key)
+                self._items_by_key[key] = dict(item)
+            return None
+        if t == "response.function_call_arguments.delta" and isinstance(ev.get("delta"), str):
+            key = self._item_key(ev)
+            existing = self._items_by_key.get(key)
+            if existing and existing.get("type") == "function_call":
+                prev = existing.get("arguments") if isinstance(existing.get("arguments"), str) else ""
+                existing["arguments"] = prev + ev["delta"]
+        return None
+
+    def to_completion(self) -> Dict[str, Any]:
+        if self._final is not None:
+            return self._final
+        output: List[Dict[str, Any]] = [self._items_by_key[k] for k in self._item_order]
+        if self._text_parts or not output:
+            output.append(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "".join(self._text_parts)}],
+                }
+            )
+        return {
+            "object": "response",
+            "status": "completed",
+            "model": self._model,
+            "output": output,
+            "usage": {},
+        }
+
+    def _item_key(self, ev: Mapping[str, Any], item: Optional[Mapping[str, Any]] = None) -> str:
+        idx = ev.get("output_index")
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            return f"idx:{idx}"
+        ident = (item.get("call_id") or item.get("id")) if item else None
+        ident = ident or ev.get("item_id")
+        if isinstance(ident, str) and ident:
+            return f"id:{ident}"
+        return f"seq:{len(self._item_order)}"
 
 
 @dataclass
@@ -176,17 +333,7 @@ def _default_stream(base_url, path, body, api_key, headers=None, timeout=None):
             f"grok-loop-kit: POST {path} (stream) failed {exc.code}: {detail}"
         ) from exc
     try:
-        for raw in resp:
-            line = raw.decode("utf-8").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if not payload or payload == "[DONE]":
-                continue
-            try:
-                yield json.loads(payload)
-            except json.JSONDecodeError:
-                continue
+        yield from iter_sse_events(resp)
     finally:
         resp.close()
 
@@ -263,7 +410,9 @@ class GrokLoopClient:
         self.recall_verifier = recall_verifier
         self.on_recall_warning = on_recall_warning
         self.extra_body = extra_body or {}
-        self.reasoning_effort: Optional[ReasoningEffort] = validate_reasoning_effort(reasoning_effort)
+        self.reasoning_effort: Optional[ReasoningEffort] = validate_reasoning_effort(
+            reasoning_effort, self.model
+        )
         self._post_impl: Poster = poster or _default_post
         self._stream_impl = stream_poster or _default_stream
 
@@ -302,9 +451,16 @@ class GrokLoopClient:
         extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
         """Send a user turn through the loop, auto-compacting when due."""
-        validate_reasoning_effort(reasoning_effort)
-        self.messages.append({"role": "user", "content": user_content})
-        return self._run_turn(1, tools, reasoning_effort=reasoning_effort, extra_body=extra_body)
+        return self._execute_turn(
+            [{"role": "user", "content": user_content}],
+            1,
+            tools,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+            execute_request=lambda: self._post_responses(
+                self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+            ),
+        )
 
     def send_tool_outputs(
         self,
@@ -315,13 +471,39 @@ class GrokLoopClient:
         extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
         """Submit tool-call results and continue the loop (counts as a turn)."""
-        validate_reasoning_effort(reasoning_effort)
-        for o in outputs:
-            self.messages.append(
-                {"type": "function_call_output", "call_id": o["call_id"], "output": o["output"]}
-            )
-        return self._run_turn(
-            len(outputs), tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+        pending = [
+            {"type": "function_call_output", "call_id": o["call_id"], "output": o["output"]}
+            for o in outputs
+        ]
+        return self._execute_turn(
+            pending,
+            len(outputs),
+            tools,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+            execute_request=lambda: self._post_responses(
+                self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+            ),
+        )
+
+    def stream_events(
+        self,
+        input_items: List[InputItem],
+        tools: Optional[List[Tool]] = None,
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stateless SSE stream: yield parsed event dicts without mutating transcript state."""
+        body = self._build_responses_body(
+            input_items,
+            tools,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+            stream=True,
+        )
+        yield from self._stream_impl(
+            self.base_url, "/responses", body, self.api_key, self.headers, self.timeout
         )
 
     def stream_message(
@@ -334,38 +516,25 @@ class GrokLoopClient:
         extra_body: Optional[Dict[str, Any]] = None,
     ) -> CompletionWithMeta:
         """Stream a user turn: deltas go to ``on_token``; returns the final completion."""
-        validate_reasoning_effort(reasoning_effort)
-        self.messages.append({"role": "user", "content": user_content})
-        preflight_compacted = self._prepare_turn(1, tools)
 
-        body = self._build_responses_body(
-            self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+        def _do_stream() -> Dict[str, Any]:
+            acc = StreamEventAccumulator(self.model)
+            for ev in self.stream_events(
+                self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
+            ):
+                delta = acc.handle(ev)
+                if delta is not None and on_token:
+                    on_token(delta)
+            return acc.to_completion()
+
+        return self._execute_turn(
+            [{"role": "user", "content": user_content}],
+            1,
+            tools,
+            reasoning_effort=reasoning_effort,
+            extra_body=extra_body,
+            execute_request=_do_stream,
         )
-
-        text_parts: List[str] = []
-        final: Optional[Dict[str, Any]] = None
-        for ev in self._stream_impl(
-            self.base_url, "/responses", body, self.api_key, self.headers, self.timeout
-        ):
-            t = ev.get("type", "")
-            if t.endswith("output_text.delta") and isinstance(ev.get("delta"), str):
-                text_parts.append(ev["delta"])
-                if on_token:
-                    on_token(ev["delta"])
-            elif t == "response.completed" and ev.get("response"):
-                final = ev["response"]
-
-        completion = final or {
-            "object": "response",
-            "status": "completed",
-            "model": self.model,
-            "output": [
-                {"type": "message", "role": "assistant",
-                 "content": [{"type": "output_text", "text": "".join(text_parts)}]}
-            ],
-            "usage": {},
-        }
-        return self._finalize_turn(completion, preflight_compacted=preflight_compacted)
 
     def create_response(
         self,
@@ -533,22 +702,54 @@ class GrokLoopClient:
             )
         return compaction
 
-    def _run_turn(
+    def _capture_snapshot(self) -> Dict[str, Any]:
+        return {
+            "messages": list(self.messages),
+            "turn_count": self.turn_count,
+            "accumulated_tokens": self.accumulated_tokens,
+            "turns_since_compact": self.turns_since_compact,
+            "total_compactions": self.total_compactions,
+            "skipped_compactions": self.skipped_compactions,
+            "estimated_tokens_saved": self.estimated_tokens_saved,
+            "_last_input_tokens": self._last_input_tokens,
+            "_observed_compaction_ratio": self._observed_compaction_ratio,
+            "_pending_recall_check": self._pending_recall_check,
+        }
+
+    def _restore_snapshot(self, snap: Dict[str, Any]) -> None:
+        for attr, val in snap.items():
+            setattr(self, attr, val)
+
+    def _execute_turn(
         self,
+        pending_items: List[InputItem],
         pending_count: int,
         tools: Optional[List[Tool]],
         *,
         reasoning_effort: Optional[ReasoningEffort] = None,
         extra_body: Optional[Dict[str, Any]] = None,
+        execute_request: Callable[[], Dict[str, Any]],
     ) -> CompletionWithMeta:
-        preflight_compacted = self._prepare_turn(pending_count, tools)
-        completion = self._post_responses(
-            self.messages, tools, reasoning_effort=reasoning_effort, extra_body=extra_body
-        )
-        return self._finalize_turn(completion, preflight_compacted=preflight_compacted)
+        del extra_body
+        validate_reasoning_effort(reasoning_effort, self.model)
+        snapshot = self._capture_snapshot()
+        try:
+            self.messages.extend(pending_items)
+            preflight_compacted = self._prepare_turn(pending_count, tools)
+            completion = execute_request()
+            return self._finalize_turn(
+                completion, preflight_compacted=preflight_compacted, tools=tools
+            )
+        except Exception:
+            self._restore_snapshot(snapshot)
+            raise
 
     def _finalize_turn(
-        self, completion: Dict[str, Any], *, preflight_compacted: bool = False
+        self,
+        completion: Dict[str, Any],
+        *,
+        preflight_compacted: bool = False,
+        tools: Optional[List[Tool]] = None,
     ) -> CompletionWithMeta:
         """Shared post-completion bookkeeping: preserve output, tally tokens, compact."""
         # Preserve ALL output items verbatim (messages, reasoning, function_calls).
@@ -580,7 +781,7 @@ class GrokLoopClient:
                 self.on_recall_warning(warning)
 
         current_tokens = (
-            estimate_input_tokens(self.messages, self.instructions)
+            estimate_input_tokens(self.messages, self.instructions, tools)
             if self._policy.cost_policy == "cliff-aware" and self.accumulated_tokens == 0
             else self.accumulated_tokens
         )
@@ -631,6 +832,7 @@ class GrokLoopClient:
         *,
         reasoning_effort: Optional[ReasoningEffort] = None,
         extra_body: Optional[Dict[str, Any]] = None,
+        stream: bool = False,
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"model": self.model, "input": list(input_items)}
         if self.instructions:
@@ -640,12 +842,18 @@ class GrokLoopClient:
         if self.reasoning_effort is not None:
             body["reasoning"] = {"effort": self.reasoning_effort}
         if self.extra_body:
-            body.update({k: v for k, v in self.extra_body.items() if v is not None})
-        call_effort = validate_reasoning_effort(reasoning_effort)
+            body.update(
+                {k: v for k, v in self.extra_body.items() if v is not None and k not in PROTECTED_BODY_KEYS}
+            )
+        call_effort = validate_reasoning_effort(reasoning_effort, self.model)
         if call_effort is not None:
             body["reasoning"] = {"effort": call_effort}
         if extra_body:
-            body.update({k: v for k, v in extra_body.items() if v is not None})
+            body.update(
+                {k: v for k, v in extra_body.items() if v is not None and k not in PROTECTED_BODY_KEYS}
+            )
+        if stream:
+            body["stream"] = True
         return body
 
     def _post_responses(
@@ -686,10 +894,19 @@ class GrokLoopClient:
 
     def _backoff_s(self, attempt: int, retry_after: Optional[str]) -> float:
         if retry_after is not None:
-            try:
-                return max(0.0, float(retry_after))
-            except ValueError:
-                pass
+            stripped = retry_after.strip()
+            if stripped:
+                try:
+                    return max(0.0, float(stripped))
+                except ValueError:
+                    pass
+                try:
+                    dt = email.utils.parsedate_to_datetime(stripped)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+                except (ValueError, TypeError, OverflowError):
+                    pass
         return (self.retry_base_ms * (2 ** attempt)) / 1000.0
 
 

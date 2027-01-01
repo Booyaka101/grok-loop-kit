@@ -40,30 +40,210 @@ const DEFAULTS = {
   retryBaseMs: 500,
 } as const;
 
-const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh']);
+const BASE_REASONING_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh']);
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const PROTECTED_BODY_KEYS = new Set(['input', 'stream']);
+
+interface TurnSnapshot {
+  messages: ResponsesInputItem[];
+  turnCount: number;
+  accumulatedTokens: number;
+  turnsSinceCompact: number;
+  totalCompactions: number;
+  skippedCompactions: number;
+  estimatedTokensSaved: number;
+  lastInputTokens: number;
+  observedCompactionRatio: number;
+  pendingRecallCheck: boolean;
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error(
+    signal?.reason !== undefined ? String(signal.reason) : 'This operation was aborted',
+  );
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortName(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function isCallerAbort(err: unknown, userSignal?: AbortSignal, timeoutSignal?: AbortSignal): boolean {
+  if (userSignal?.aborted) return true;
+  return isAbortName(err) && !timeoutSignal?.aborted;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError(signal));
+  if (!signal) return new Promise<void>((resolve) => setTimeout(resolve, ms));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isGrok47Model(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  return normalized === 'grok-4.7' || normalized.startsWith('grok-4.7-');
+}
 
 export function resolveReasoningEffort(
   reasoning?: ReasoningConfig,
   reasoningEffort?: ReasoningEffort,
+  model: string = DEFAULTS.model,
 ): ReasoningEffort | undefined {
   if (reasoning !== undefined && (typeof reasoning !== 'object' || reasoning === null || Array.isArray(reasoning))) {
     throw new Error('grok-loop-kit: reasoning must be an object with an optional effort field');
   }
   const effort = reasoning?.effort ?? reasoningEffort;
-  if (effort !== undefined && !VALID_REASONING_EFFORTS.has(effort)) {
+  if (effort === undefined) return undefined;
+  const allowNone = !isGrok47Model(model);
+  if (!BASE_REASONING_EFFORTS.has(effort) && !(allowNone && effort === 'none')) {
+    const expected = allowNone
+      ? 'none, low, medium, high, xhigh'
+      : 'low, medium, high, xhigh';
     throw new Error(
-      `grok-loop-kit: invalid reasoning effort "${String(effort)}"; expected one of low, medium, high, xhigh`,
+      `grok-loop-kit: invalid reasoning effort "${String(effort)}" for model "${model}"; expected one of ${expected}`,
     );
   }
   return effort;
 }
 
-function assignDefined(target: Record<string, unknown>, source: Record<string, unknown>): void {
+function assignDefined(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+  skipKeys?: ReadonlySet<string>,
+): void {
   for (const [k, v] of Object.entries(source)) {
+    if (skipKeys?.has(k)) continue;
     if (v !== undefined) target[k] = v;
   }
+}
+
+function formatStreamError(label: string, ev: Record<string, unknown>): string {
+  const response = ev.response as Record<string, unknown> | undefined;
+  const errObj = (ev.error ?? response?.error) as Record<string, unknown> | string | undefined;
+  const incomplete = response?.incomplete_details as Record<string, unknown> | undefined;
+  const parts: string[] = [];
+  if (typeof errObj === 'string' && errObj) {
+    parts.push(errObj);
+  } else if (errObj && typeof errObj === 'object') {
+    if (typeof errObj.code === 'string' && errObj.code) parts.push(errObj.code);
+    if (typeof errObj.message === 'string' && errObj.message) parts.push(errObj.message);
+  }
+  if (typeof ev.message === 'string' && ev.message && !parts.includes(ev.message)) {
+    parts.push(ev.message);
+  }
+  if (typeof incomplete?.reason === 'string' && incomplete.reason) {
+    parts.push(`reason=${incomplete.reason}`);
+  }
+  const detail = parts.length ? `: ${parts.join(' - ')}` : '';
+  return `grok-loop-kit: SSE stream ${label}${detail}`;
+}
+
+/** Stateful SSE event reducer shared by GrokLoopClient and GrokLoopChatModel. */
+export class StreamEventAccumulator {
+  private readonly model: string;
+  private readonly textParts: string[] = [];
+  private readonly itemsByKey = new Map<string, Record<string, unknown>>();
+  private readonly itemOrder: string[] = [];
+  private final: RawCompletion | null = null;
+
+  constructor(model: string) {
+    this.model = model;
+  }
+
+  /** Consume one SSE event; returns any output text delta emitted by it. */
+  handle(ev: Record<string, unknown>): string | null {
+    const type = typeof ev.type === 'string' ? ev.type : '';
+    if (type.endsWith('output_text.delta') && typeof ev.delta === 'string') {
+      this.textParts.push(ev.delta);
+      return ev.delta;
+    }
+    if (type === 'response.completed' && ev.response) {
+      this.final = ev.response as RawCompletion;
+      return null;
+    }
+    if (type === 'response.failed' || type === 'response.incomplete' || type === 'error') {
+      throw new Error(formatStreamError(type, ev));
+    }
+    if (type === 'response.output_item.added' || type === 'response.output_item.done') {
+      const item = ev.item as Record<string, unknown> | undefined;
+      if (item && (item.type === 'function_call' || item.type === 'reasoning')) {
+        const key = this.itemKey(ev, item);
+        if (!this.itemsByKey.has(key)) this.itemOrder.push(key);
+        this.itemsByKey.set(key, item);
+      }
+      return null;
+    }
+    if (type === 'response.function_call_arguments.delta' && typeof ev.delta === 'string') {
+      const key = this.itemKey(ev);
+      const existing = this.itemsByKey.get(key);
+      if (existing && existing.type === 'function_call') {
+        const prev = typeof existing.arguments === 'string' ? existing.arguments : '';
+        this.itemsByKey.set(key, { ...existing, arguments: prev + ev.delta });
+      }
+    }
+    return null;
+  }
+
+  toCompletion(): RawCompletion {
+    if (this.final) return this.final;
+    const output: RawCompletion['output'] = [];
+    for (const key of this.itemOrder) {
+      const item = this.itemsByKey.get(key);
+      if (item) output.push(item as NonNullable<RawCompletion['output']>[number]);
+    }
+    if (this.textParts.length > 0 || output.length === 0) {
+      output.push({
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: this.textParts.join('') }],
+      });
+    }
+    return {
+      object: 'response',
+      status: 'completed',
+      model: this.model,
+      output,
+      usage: {},
+    };
+  }
+
+  private itemKey(ev: Record<string, unknown>, item?: Record<string, unknown>): string {
+    if (typeof ev.output_index === 'number') return `idx:${ev.output_index}`;
+    const id = item?.call_id ?? item?.id ?? ev.item_id;
+    if (typeof id === 'string' && id) return `id:${id}`;
+    return `seq:${this.itemOrder.length}`;
+  }
+}
+
+function extractSseBlockData(block: string): string | null {
+  const dataLines: string[] = [];
+  for (const line of block.split('\n')) {
+    if (line.startsWith('data:')) {
+      const raw = line.slice(5);
+      dataLines.push(raw.startsWith(' ') ? raw.slice(1) : raw);
+    }
+  }
+  if (!dataLines.length) return null;
+  const payload = dataLines.join('\n').trim();
+  if (!payload || payload === '[DONE]') return null;
+  return payload;
+}
+
+function normalizeSseChunk(raw: string, flush: boolean): string {
+  const withCrlf = raw.replace(/\r\n/g, '\n');
+  return flush ? withCrlf.replace(/\r/g, '\n') : withCrlf.replace(/\r(?!$)/g, '\n');
 }
 
 /**
@@ -146,7 +326,7 @@ export class GrokLoopClient {
     this.recallVerifier = opts.recallVerifier;
     this.onRecallWarning = opts.onRecallWarning;
     this.extraBody = opts.extraBody;
-    this.reasoningEffort = resolveReasoningEffort(opts.reasoning, opts.reasoningEffort);
+    this.reasoningEffort = resolveReasoningEffort(opts.reasoning, opts.reasoningEffort, this.model);
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== 'function') {
       throw new Error('grok-loop-kit: no fetch available; pass opts.fetch on older runtimes');
@@ -180,9 +360,13 @@ export class GrokLoopClient {
     tools?: Tool[],
     opts?: Omit<CallOptions, 'tools'>,
   ): Promise<CompletionWithMeta> {
-    resolveReasoningEffort(opts?.reasoning, opts?.reasoningEffort);
-    this.messages.push({ role: 'user', content: userContent });
-    return this.runTurn(1, tools, opts);
+    return this.executeTurn(
+      [{ role: 'user', content: userContent }],
+      1,
+      tools,
+      opts,
+      () => this.postResponses(this.messages, tools, opts),
+    );
   }
 
   /**
@@ -194,11 +378,18 @@ export class GrokLoopClient {
     tools?: Tool[],
     opts?: Omit<CallOptions, 'tools'>,
   ): Promise<CompletionWithMeta> {
-    resolveReasoningEffort(opts?.reasoning, opts?.reasoningEffort);
-    for (const o of outputs) {
-      this.messages.push({ type: 'function_call_output', call_id: o.call_id, output: o.output });
-    }
-    return this.runTurn(outputs.length, tools, opts);
+    const pendingItems: ResponsesInputItem[] = outputs.map((o) => ({
+      type: 'function_call_output',
+      call_id: o.call_id,
+      output: o.output,
+    }));
+    return this.executeTurn(
+      pendingItems,
+      outputs.length,
+      tools,
+      opts,
+      () => this.postResponses(this.messages, tools, opts),
+    );
   }
 
   /** Clear all loop state (transcript and counters), keeping configuration. */
@@ -296,6 +487,85 @@ export class GrokLoopClient {
   }
 
   /**
+   * Stateless SSE stream: yield parsed Responses API SSE event objects as they
+   * arrive without mutating this client's transcript. Used by the LangChain adapter.
+   */
+  async *streamEvents(
+    input: ResponsesInputItem[],
+    opts: CallOptions = {},
+  ): AsyncGenerator<Record<string, unknown>> {
+    resolveReasoningEffort(opts.reasoning, opts.reasoningEffort, this.model);
+    if (opts.signal?.aborted) throw createAbortError(opts.signal);
+    const body = this.buildResponsesBody(input, opts.tools, opts, true);
+    const { signal, cleanup } = this.buildSignal(opts.signal);
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/responses`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+          authorization: `Bearer ${this.apiKey}`,
+          ...this.headers,
+        },
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+
+    if (!res.ok || !res.body) {
+      cleanup();
+      const text = res.body ? await res.text().catch(() => '') : '';
+      throw new Error(`grok-loop-kit: POST /responses (stream) failed ${res.status}: ${text.slice(0, 500)}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finished = false;
+
+    const parseBlock = (block: string): Record<string, unknown> | null => {
+      const payload = extractSseBlockData(block);
+      if (!payload) return null;
+      try {
+        const parsed = JSON.parse(payload);
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    try {
+      for (;;) {
+        if (opts.signal?.aborted) throw createAbortError(opts.signal);
+        const { done, value } = await reader.read();
+        if (done) {
+          finished = true;
+          break;
+        }
+        buffer = normalizeSseChunk(buffer + decoder.decode(value, { stream: true }), false);
+        const blocks = buffer.split('\n\n');
+        buffer = blocks.pop() ?? '';
+        for (const block of blocks) {
+          const ev = parseBlock(block);
+          if (ev) yield ev;
+        }
+      }
+      buffer = normalizeSseChunk(buffer + decoder.decode(), true);
+      for (const block of buffer.split('\n\n')) {
+        const ev = parseBlock(block);
+        if (ev) yield ev;
+      }
+    } finally {
+      cleanup();
+      if (!finished) void reader.cancel().catch(() => {});
+    }
+  }
+
+  /**
    * Stream a user message: tokens are delivered to `onToken` as they arrive,
    * and the resolved value is the final completion (with `_grokLoopKit`), after
    * the same transcript/compaction bookkeeping as `sendMessage`.
@@ -304,31 +574,68 @@ export class GrokLoopClient {
     userContent: string,
     opts: CallOptions & { onToken?: (delta: string) => void } = {},
   ): Promise<CompletionWithMeta> {
-    // Validate per-call reasoning before mutating transcript state.
     const perCall: PerCall = {
       signal: opts.signal,
       reasoning: opts.reasoning,
       reasoningEffort: opts.reasoningEffort,
       extraBody: opts.extraBody,
     };
-    resolveReasoningEffort(perCall.reasoning, perCall.reasoningEffort);
-    this.messages.push({ role: 'user', content: userContent });
-    const preflightCompacted = await this.prepareTurn(1, opts.tools, perCall);
-    const completion = await this.streamResponses(this.messages, opts.tools, opts.onToken, perCall);
-    return this.finalizeTurn(completion, preflightCompacted);
+    return this.executeTurn(
+      [{ role: 'user', content: userContent }],
+      1,
+      opts.tools,
+      perCall,
+      () => this.streamResponses(this.messages, opts.tools, opts.onToken, perCall),
+    );
   }
 
-  /** One model round-trip against the current transcript + optional compaction. */
-  private async runTurn(
+  private captureSnapshot(): TurnSnapshot {
+    return {
+      messages: this.messages.slice(),
+      turnCount: this.turnCount,
+      accumulatedTokens: this.accumulatedTokens,
+      turnsSinceCompact: this.turnsSinceCompact,
+      totalCompactions: this.totalCompactions,
+      skippedCompactions: this.skippedCompactions,
+      estimatedTokensSaved: this.estimatedTokensSaved,
+      lastInputTokens: this.lastInputTokens,
+      observedCompactionRatio: this.observedCompactionRatio,
+      pendingRecallCheck: this.pendingRecallCheck,
+    };
+  }
+
+  private restoreSnapshot(snap: TurnSnapshot): void {
+    this.messages = snap.messages;
+    this.turnCount = snap.turnCount;
+    this.accumulatedTokens = snap.accumulatedTokens;
+    this.turnsSinceCompact = snap.turnsSinceCompact;
+    this.totalCompactions = snap.totalCompactions;
+    this.skippedCompactions = snap.skippedCompactions;
+    this.estimatedTokensSaved = snap.estimatedTokensSaved;
+    this.lastInputTokens = snap.lastInputTokens;
+    this.observedCompactionRatio = snap.observedCompactionRatio;
+    this.pendingRecallCheck = snap.pendingRecallCheck;
+  }
+
+  /** Transactional turn wrapper shared by sendMessage, sendToolOutputs, and streamMessage. */
+  private async executeTurn(
+    pendingItems: ResponsesInputItem[],
     pendingCount: number,
-    tools?: Tool[],
-    perCall?: PerCall,
+    tools: Tool[] | undefined,
+    perCall: PerCall | undefined,
+    executeRequest: () => Promise<RawCompletion>,
   ): Promise<CompletionWithMeta> {
-    // Validate per-call reasoning before incrementing turn counters.
-    resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort);
-    const preflightCompacted = await this.prepareTurn(pendingCount, tools, perCall);
-    const completion = await this.postResponses(this.messages, tools, perCall);
-    return this.finalizeTurn(completion, preflightCompacted);
+    resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort, this.model);
+    const snapshot = this.captureSnapshot();
+    try {
+      this.messages.push(...pendingItems);
+      const preflightCompacted = await this.prepareTurn(pendingCount, tools, perCall);
+      const completion = await executeRequest();
+      return await this.finalizeTurn(completion, preflightCompacted, tools, perCall);
+    } catch (err) {
+      this.restoreSnapshot(snapshot);
+      throw err;
+    }
   }
 
   /** Shared pre-flight setup: advance counters, inject ledger, guard 200k cliff. */
@@ -412,6 +719,8 @@ export class GrokLoopClient {
   private async finalizeTurn(
     completion: RawCompletion,
     preflightCompacted = false,
+    tools?: Tool[],
+    perCall?: PerCall,
   ): Promise<CompletionWithMeta> {
     // Preserve ALL output items verbatim (messages, reasoning, function_calls)
     // so tool-calling continuations reference the right call ids.
@@ -445,7 +754,7 @@ export class GrokLoopClient {
 
     const currentTokens =
       this.policy.costPolicy === 'cliff-aware' && this.accumulatedTokens === 0
-        ? estimateInputTokens(this.messages, this.instructions)
+        ? estimateInputTokens(this.messages, this.instructions, tools)
         : this.accumulatedTokens;
 
     const skipSameTurnAfterPreflight =
@@ -463,7 +772,13 @@ export class GrokLoopClient {
         observedCompactionRatio: this.observedCompactionRatio,
       });
       if (decision.action === 'compact') {
-        await this.compactSegment(this.messages, [], decision.reason ?? 'schedule');
+        await this.compactSegment(
+          this.messages,
+          [],
+          decision.reason ?? 'schedule',
+          undefined,
+          perCall,
+        );
       } else if (decision.action === 'skip' && decision.skipReason) {
         this.skippedCompactions += 1;
         this.onCompactionSkip?.({
@@ -493,15 +808,15 @@ export class GrokLoopClient {
     perCall?: PerCall,
     stream = false,
   ): Record<string, unknown> {
-    const body: Record<string, unknown> = { model: this.model, input };
-    if (stream) body.stream = true;
+    const body: Record<string, unknown> = { model: this.model, input: input.slice() };
     if (this.instructions) body.instructions = this.instructions;
     if (tools && tools.length) body.tools = tools;
     if (this.reasoningEffort) body.reasoning = { effort: this.reasoningEffort };
-    if (this.extraBody) assignDefined(body, this.extraBody);
-    const callEffort = resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort);
+    if (this.extraBody) assignDefined(body, this.extraBody, PROTECTED_BODY_KEYS);
+    const callEffort = resolveReasoningEffort(perCall?.reasoning, perCall?.reasoningEffort, this.model);
     if (callEffort) body.reasoning = { effort: callEffort };
-    if (perCall?.extraBody) assignDefined(body, perCall.extraBody);
+    if (perCall?.extraBody) assignDefined(body, perCall.extraBody, PROTECTED_BODY_KEYS);
+    if (stream) body.stream = true;
     return body;
   }
 
@@ -527,73 +842,12 @@ export class GrokLoopClient {
     onToken?: (delta: string) => void,
     perCall?: PerCall,
   ): Promise<RawCompletion> {
-    const body = this.buildResponsesBody(input, tools, perCall, true);
-
-    const res = await this.fetchImpl(`${this.baseUrl}/responses`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        authorization: `Bearer ${this.apiKey}`,
-        ...this.headers,
-      },
-      body: JSON.stringify(body),
-      signal: this.buildSignal(perCall?.signal),
-    });
-    if (!res.ok || !res.body) {
-      const text = res.body ? await res.text().catch(() => '') : '';
-      throw new Error(`grok-loop-kit: POST /responses (stream) failed ${res.status}: ${text.slice(0, 500)}`);
+    const acc = new StreamEventAccumulator(this.model);
+    for await (const ev of this.streamEvents(input, { ...perCall, tools })) {
+      const delta = acc.handle(ev);
+      if (delta !== null) onToken?.(delta);
     }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let final: RawCompletion | null = null;
-    const textParts: string[] = [];
-
-    const handle = (json: Record<string, unknown>): void => {
-      const type = typeof json.type === 'string' ? json.type : '';
-      if (type.endsWith('output_text.delta') && typeof json.delta === 'string') {
-        textParts.push(json.delta);
-        onToken?.(json.delta);
-      } else if (type === 'response.completed' && json.response) {
-        final = json.response as RawCompletion;
-      }
-    };
-
-    // eslint-disable-next-line no-constant-condition
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const events = buffer.split('\n\n');
-      buffer = events.pop() ?? '';
-      for (const ev of events) {
-        for (const line of ev.split('\n')) {
-          const t = line.trim();
-          if (!t.startsWith('data:')) continue;
-          const data = t.slice(5).trim();
-          if (!data || data === '[DONE]') continue;
-          try {
-            handle(JSON.parse(data) as Record<string, unknown>);
-          } catch {
-            /* ignore keep-alives / partial frames */
-          }
-        }
-      }
-    }
-
-    if (final) return final;
-    // No terminal event: assemble a completion from accumulated deltas.
-    return {
-      object: 'response',
-      status: 'completed',
-      model: this.model,
-      output: [
-        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: textParts.join('') }] },
-      ],
-      usage: {},
-    };
+    return acc.toCompletion();
   }
 
   private async post<T>(path: string, body: unknown, perCall?: PerCall): Promise<T> {
@@ -602,6 +856,8 @@ export class GrokLoopClient {
     let lastErr: unknown;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (perCall?.signal?.aborted) throw createAbortError(perCall.signal);
+      const { signal, timeoutSignal, cleanup } = this.buildSignal(perCall?.signal);
       try {
         const res = await this.fetchImpl(url, {
           method: 'POST',
@@ -611,44 +867,71 @@ export class GrokLoopClient {
             ...this.headers,
           },
           body: payload,
-          signal: this.buildSignal(perCall?.signal),
+          signal,
         });
         if (res.ok) return (await res.json()) as T;
 
         // Retry transient statuses; surface everything else immediately.
         if (RETRYABLE_STATUS.has(res.status) && attempt < this.maxRetries) {
-          await sleep(this.backoffMs(attempt, res.headers.get('retry-after')));
+          const delayMs = this.backoffMs(attempt, res.headers.get('retry-after'));
+          cleanup();
+          await sleep(delayMs, perCall?.signal);
           continue;
         }
         const text = await res.text().catch(() => '');
         throw new Error(`grok-loop-kit: POST ${path} failed ${res.status}: ${text.slice(0, 500)}`);
       } catch (err) {
         lastErr = err;
-        // Network/timeout error: retry if attempts remain, else rethrow.
+        if (isCallerAbort(err, perCall?.signal, timeoutSignal)) throw err;
         const isHttpError = err instanceof Error && err.message.startsWith('grok-loop-kit: POST');
         if (isHttpError || attempt >= this.maxRetries) throw err;
-        await sleep(this.backoffMs(attempt, null));
+        cleanup();
+        await sleep(this.backoffMs(attempt, null), perCall?.signal);
+      } finally {
+        cleanup();
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
   /** Combine the client timeout with an optional per-call abort signal. */
-  private buildSignal(userSignal?: AbortSignal): AbortSignal | undefined {
-    const timeout = this.timeoutMs ? AbortSignal.timeout(this.timeoutMs) : undefined;
-    if (timeout && userSignal) {
-      // AbortSignal.any is available on Node 20+/modern runtimes.
-      const anyFn = (AbortSignal as { any?: (s: AbortSignal[]) => AbortSignal }).any;
-      return anyFn ? anyFn([timeout, userSignal]) : userSignal;
+  private buildSignal(userSignal?: AbortSignal): {
+    signal?: AbortSignal;
+    timeoutSignal?: AbortSignal;
+    cleanup: () => void;
+  } {
+    if (!this.timeoutMs) {
+      return { signal: userSignal, cleanup: () => {} };
     }
-    return timeout ?? userSignal;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const err = new Error(`grok-loop-kit: request timed out after ${this.timeoutMs}ms`);
+      err.name = 'TimeoutError';
+      controller.abort(err);
+    }, this.timeoutMs);
+    const timeoutSignal = controller.signal;
+    const cleanup = () => clearTimeout(timer);
+    if (userSignal) {
+      const anyFn = (AbortSignal as { any?: (s: AbortSignal[]) => AbortSignal }).any;
+      return {
+        signal: anyFn ? anyFn([timeoutSignal, userSignal]) : userSignal,
+        timeoutSignal,
+        cleanup,
+      };
+    }
+    return { signal: timeoutSignal, timeoutSignal, cleanup };
   }
 
-  /** Exponential backoff, honoring a numeric Retry-After header when present. */
+  /** Exponential backoff, honoring numeric-seconds or HTTP-date Retry-After headers. */
   private backoffMs(attempt: number, retryAfter: string | null): number {
     if (retryAfter) {
-      const secs = Number(retryAfter);
-      if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+      const trimmed = retryAfter.trim();
+      if (trimmed) {
+        const secs = Number(trimmed);
+        if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+        const dateMs = Date.parse(trimmed);
+        if (Number.isFinite(dateMs)) return Math.max(0, dateMs - Date.now());
+      }
     }
     return this.retryBaseMs * 2 ** attempt;
   }

@@ -415,6 +415,15 @@ def _with_langchain_stub():
             merged = {**self.kwargs, **kwargs}
             return await self._bound.ainvoke(messages, **merged)
 
+        def stream(self, messages, **kwargs):
+            merged = {**self.kwargs, **kwargs}
+            return self._bound.stream(messages, **merged)
+
+        async def astream(self, messages, **kwargs):
+            merged = {**self.kwargs, **kwargs}
+            async for chunk in self._bound.astream(messages, **merged):
+                yield chunk
+
     class BaseChatModel:
         def __init__(self, **kwargs):
             for cls in reversed(type(self).__mro__):
@@ -436,6 +445,14 @@ def _with_langchain_stub():
         async def ainvoke(self, messages, **kwargs):
             res = await self._agenerate(messages, **kwargs)
             return res.generations[0].message
+
+        def stream(self, messages, **kwargs):
+            for chunk in self._stream(messages, **kwargs):
+                yield chunk.message
+
+        async def astream(self, messages, **kwargs):
+            async for chunk in self._astream(messages, **kwargs):
+                yield chunk.message
 
     class BaseMessage:
         type = "base"
@@ -469,6 +486,9 @@ def _with_langchain_stub():
             self.usage_metadata = usage_metadata
             self.additional_kwargs = additional_kwargs or {}
 
+    class AIMessageChunk(AIMessage):
+        type = "AIMessageChunk"
+
     class ToolMessage(BaseMessage):
         type = "tool"
 
@@ -479,6 +499,9 @@ def _with_langchain_stub():
     class ChatGeneration:
         def __init__(self, message):
             self.message = message
+
+    class ChatGenerationChunk(ChatGeneration):
+        pass
 
     class ChatResult:
         def __init__(self, generations, llm_output=None):
@@ -504,8 +527,10 @@ def _with_langchain_stub():
     msgs.SystemMessage = SystemMessage
     msgs.HumanMessage = HumanMessage
     msgs.AIMessage = AIMessage
+    msgs.AIMessageChunk = AIMessageChunk
     msgs.ToolMessage = ToolMessage
     outs.ChatGeneration = ChatGeneration
+    outs.ChatGenerationChunk = ChatGenerationChunk
     outs.ChatResult = ChatResult
     fc.convert_to_openai_tool = convert_to_openai_tool
 
@@ -1210,6 +1235,363 @@ def test_import_surface():
     print("OK: import surface")
 
 
+def test_reasoning_effort_none_allowed_on_non_47_models():
+    poster, state = make_mock_poster()
+    c43 = GrokLoopClient("test-key", model="grok-4.3", reasoning_effort="none", poster=poster)
+    c43.send_message("hi")
+    assert state["bodies"][-1]["reasoning"] == {"effort": "none"}
+
+    c46 = GrokLoopClient("test-key", model="grok-4.6", poster=poster)
+    c46.send_message("override", reasoning_effort="none")
+    assert state["bodies"][-1]["reasoning"] == {"effort": "none"}
+
+    for model_name in ("grok-4.7", "grok-4.7-2026-01"):
+        try:
+            GrokLoopClient("test-key", model=model_name, reasoning_effort="none")  # type: ignore[arg-type]
+            raise AssertionError(f"expected ValueError for {model_name}")
+        except ValueError as exc:
+            assert "invalid reasoning_effort" in str(exc)
+    print("OK: model-aware reasoning_effort='none'")
+
+
+def test_http_date_retry_after_and_extra_body_guards():
+    import email.utils
+    import time as _time
+    from datetime import datetime, timedelta, timezone
+
+    poster, state = make_mock_poster()
+    client = GrokLoopClient(
+        "test-key",
+        retry_base_ms=60_000,
+        extra_body={"input": ["bad"], "stream": True, "temperature": 0.4},
+        poster=poster,
+    )
+    past_date = email.utils.format_datetime(datetime.now(timezone.utc) - timedelta(seconds=5), usegmt=True)
+    assert client._backoff_s(0, past_date) == 0.0
+    future_date = email.utils.format_datetime(datetime.now(timezone.utc) + timedelta(seconds=3), usegmt=True)
+    wait = client._backoff_s(0, future_date)
+    assert 0.0 <= wait <= 4.0, wait
+
+    client.send_message("preserve input", extra_body={"input": ["worse"], "stream": False})
+    body = state["bodies"][-1]
+    assert body["input"][0]["content"] == "preserve input"
+    assert "stream" not in body
+    assert body["temperature"] == 0.4
+
+    seen_bodies = []
+
+    def inspecting_stream(_base_url, _path, sbody, _api_key, _headers=None, _timeout=None):
+        seen_bodies.append(sbody)
+        yield {"type": "response.output_text.delta", "delta": "ok"}
+
+    sclient = GrokLoopClient(
+        "test-key",
+        extra_body={"input": ["bad"], "stream": False},
+        stream_poster=inspecting_stream,
+    )
+    sclient.stream_message("stream body check", extra_body={"stream": False})
+    assert seen_bodies[0]["stream"] is True
+    assert seen_bodies[0]["input"][-1]["content"] == "stream body check"
+    _ = _time
+    print("OK: HTTP-date Retry-After, extra_body guards, and stream:True for custom stream_poster")
+
+
+def test_transactional_turn_rollback():
+    # 1. send_message HTTP error rolls back transcript and turn counters
+    calls = {"n": 0}
+
+    def flaky_poster(base_url, path, body, api_key, headers=None, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("grok-loop-kit: POST /responses failed 400: bad")
+        return {
+            "id": f"r{calls['n']}", "object": "response", "status": "completed",
+            "model": body["model"],
+            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        }
+
+    client = GrokLoopClient("test-key", max_retries=0, poster=flaky_poster)
+    client.send_message("first")
+    snap = list(client.messages)
+    try:
+        client.send_message("second fails")
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    assert client.turn_count == 1
+    assert client.turns_since_compact == 1
+    assert client.messages == snap
+
+    # 2. send_tool_outputs error rolls back
+    p_tool, _ = make_mock_poster(emit_tool_call=True)
+    tc = {"n": 0}
+
+    def fail_tool_poster(base_url, path, body, api_key, headers=None, timeout=None):
+        tc["n"] += 1
+        if tc["n"] == 2:
+            raise RuntimeError("grok-loop-kit: POST /responses failed 500: boom")
+        return p_tool(base_url, path, body, api_key, headers, timeout)
+
+    tclient = GrokLoopClient("test-key", max_retries=0, poster=fail_tool_poster)
+    r1 = tclient.send_message("call tool")
+    snap_t = list(tclient.messages)
+    cid = tclient.get_tool_calls(r1.raw)[0]["call_id"]
+    try:
+        tclient.send_tool_outputs([{"call_id": cid, "output": "x"}])
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    assert tclient.turn_count == 1
+    assert tclient.messages == snap_t
+
+    # 3. Pre-flight compaction failure rolls back
+    def fail_compact(_b, path, _body, _k, _h=None, _t=None):
+        if path == "/responses/compact":
+            raise RuntimeError("compact exploded")
+        raise AssertionError("should not call /responses")
+
+    pclient = GrokLoopClient(
+        "test-key", cost_policy="cliff-aware", cliff_tokens=100, cliff_margin_tokens=10, poster=fail_compact
+    )
+    try:
+        pclient.send_message("x" * 1000)
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    assert pclient.turn_count == 0
+    assert pclient.turns_since_compact == 0
+    assert pclient.total_compactions == 0
+    assert pclient.messages == []
+
+    # 4. stream_message SSE response.failed rolls back
+    def failing_stream(*_args):
+        yield {"type": "response.output_text.delta", "delta": "partial"}
+        yield {"type": "response.failed", "response": {"error": {"message": "boom"}}}
+
+    sclient = GrokLoopClient("test-key", stream_poster=failing_stream)
+    try:
+        sclient.stream_message("boom")
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError as exc:
+        assert "response.failed" in str(exc)
+    assert sclient.turn_count == 0
+    assert sclient.messages == []
+    print("OK: transactional rollback across send/tool/preflight/stream")
+
+
+def test_finalize_turn_includes_tools_in_token_estimate():
+    compact_calls = {"n": 0}
+
+    def no_usage_poster(_b, path, _body, _k, _h=None, _t=None):
+        if path == "/responses/compact":
+            compact_calls["n"] += 1
+            return {"output": "[COMPACTED]", "usage": {"input_tokens": 1000, "output_tokens": 50}}
+        return {
+            "id": "r1", "object": "response", "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+        }
+
+    client = GrokLoopClient(
+        "test-key",
+        cost_policy="cliff-aware",
+        cliff_tokens=50_000,
+        compact_every=20,
+        compact_at_tokens=500,
+        expected_remaining_turns=10,
+        min_compacted_tokens=50,
+        poster=no_usage_poster,
+    )
+    big_tools = [{"type": "function", "name": "huge", "description": "d" * 3000, "parameters": {"type": "object"}}]
+    client.send_message("short", tools=big_tools)
+    assert compact_calls["n"] == 1
+    print("OK: finalize_turn includes tools in token estimate")
+
+
+def test_sse_crlf_eof_utf8_errors_and_tool_preservation():
+    import http.server
+    import json as _json
+    import threading
+    from grok_loop_kit.client import iter_sse_events
+
+    # Unit check: split multi-byte UTF-8 + invalid byte replacement + split CR/LF + trailing EOF frame.
+    good = 'data: {"type":"response.output_text.delta","delta":"café"}\r\n\r\n'.encode("utf-8")
+    split_idx = good.index(b"\xc3") + 1
+    chunks = [
+        good[:split_idx],
+        good[split_idx:],
+        b'data: {"type":"response.output_text.delta","delta":"ok\xff"}\r',
+        b'\n\r\n',
+        b'data: {"type":"response.output_text.delta","delta":"!"}',
+    ]
+    events = list(iter_sse_events(chunks))
+    assert [e["delta"] for e in events] == ["café", "ok\ufffd", "!"], events
+
+    # Real HTTP E2E for CRLF stream without blank line, error events, and tool_call preservation.
+    mode = {"current": "crlf"}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("content-length") or 0)
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            m = mode["current"]
+            if m == "crlf":
+                self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"hi "}\r\n\r\n')
+                self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"there\xff"}')
+            elif m in ("response.failed", "response.incomplete", "error"):
+                payload = {
+                    "response.failed": {"type": "response.failed", "response": {"error": {"message": "boom"}}},
+                    "response.incomplete": {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}},
+                    "error": {"type": "error", "error": {"message": "bad stream"}},
+                }[m]
+                self.wfile.write(f"data: {_json.dumps(payload)}\r\n\r\n".encode("utf-8"))
+            elif m == "tool":
+                self.wfile.write(
+                    (
+                        'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}\r\n\r\n'
+                        'data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_weather","arguments":""}}\r\n\r\n'
+                        'data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\\"city\\":\\"Osaka\\"}"}\r\n\r\n'
+                    ).encode("utf-8")
+                )
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        c = GrokLoopClient("test-key", base_url=f"http://127.0.0.1:{port}/v1")
+        tokens = []
+        res = c.stream_message("crlf", on_token=tokens.append)
+        assert "".join(tokens) == "hi there\ufffd"
+        assert res.output[0]["content"][0]["text"] == "hi there\ufffd"
+
+        for err_mode in ("response.failed", "response.incomplete", "error"):
+            mode["current"] = err_mode
+            before_turns = c.turn_count
+            try:
+                c.stream_message(err_mode)
+                raise AssertionError(f"expected RuntimeError for {err_mode}")
+            except RuntimeError as exc:
+                assert err_mode in str(exc)
+            assert c.turn_count == before_turns
+
+        mode["current"] = "tool"
+        tres = c.stream_message("tool")
+        assert any(i.get("type") == "reasoning" and i.get("id") == "rs_1" for i in tres.output)
+        calls = c.get_tool_calls(tres.raw)
+        assert len(calls) == 1 and calls[0]["arguments"] == '{"city":"Osaka"}'
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("OK: SSE CRLF, EOF flush, UTF-8 replace, error events, and tool preservation")
+
+
+def test_langchain_streaming_isolation_and_prefix_cache():
+    with _with_langchain_stub() as (_SystemMessage, HumanMessage, AIMessage, ToolMessage):
+        import grok_loop_kit
+        GrokLoopChatModel = grok_loop_kit.GrokLoopChatModel
+
+        poster, state = make_mock_poster(compaction_array=True, token_estimate_usage=True)
+        stream_poster, _ = make_stream_poster()
+        model = GrokLoopChatModel(
+            compact_every=8,
+            compact_at_tokens=200,
+            poster=poster,
+            stream_poster=stream_poster,
+        )
+
+        # 1. bind_tools isolation with tool_choice
+        m_a = model.bind_tools(
+            [{"type": "function", "function": {"name": "tool_a", "parameters": {"type": "object"}}}],
+            tool_choice="auto",
+        )
+        m_b = model.bind_tools(
+            [{"type": "function", "function": {"name": "tool_b", "parameters": {"type": "object"}}}]
+        )
+        m_a.invoke([HumanMessage("a")])
+        assert [t["name"] for t in state["bodies"][-1]["tools"]] == ["tool_a"]
+        assert state["bodies"][-1]["tool_choice"] == "auto"
+        m_b.invoke([HumanMessage("b")])
+        assert [t["name"] for t in state["bodies"][-1]["tools"]] == ["tool_b"]
+        assert "tool_choice" not in state["bodies"][-1]
+        model.invoke([HumanMessage("plain")])
+        assert "tools" not in state["bodies"][-1]
+
+        # 2. Fixed mode uses split_preflight_compaction (keeps function_call + output paired)
+        fp, fs = make_mock_poster(compaction_array=True)
+        fmodel = GrokLoopChatModel(compact_every=1, poster=fp)
+        fmodel.invoke([
+            HumanMessage("u0"),
+            AIMessage("a0"),
+            AIMessage("", tool_calls=[{"id": "c1", "name": "get_weather", "args": {"city": "Tokyo"}}]),
+            ToolMessage("18C sunny", tool_call_id="c1"),
+        ])
+        sent = fs["bodies"][-1]["input"]
+        assert any(i.get("type") == "function_call" and i.get("call_id") == "c1" for i in sent)
+        assert any(i.get("type") == "function_call_output" and i.get("call_id") == "c1" for i in sent)
+
+        # 3. Prefix-hash cache across 12 turns and invalidation on divergence
+        cp, cs = make_mock_poster(compaction_array=True, token_estimate_usage=True)
+        cmodel = GrokLoopChatModel(compact_every=8, compact_at_tokens=250, poster=cp)
+        hist = [HumanMessage("seed " + "x" * 1200)]
+        hist.append(cmodel.invoke(hist))
+        for t in range(2, 13):
+            hist.append(HumanMessage(f"turn {t}"))
+            hist.append(cmodel.invoke(hist))
+        # Turn 2 compacts seed prefix, turn 8 compacts on schedule, turns 9-12 reuse cache.
+        assert cs["compact"] == 2, cs["compact"]
+        assert cs["bodies"][-1]["input"][0]["type"] == "compaction"
+        cmodel.invoke([HumanMessage("diverged root"), AIMessage("diff"), HumanMessage("next")])
+        assert cs["bodies"][-1]["input"][0]["content"] == "diverged root"
+
+        # 4. Sync _stream and async _astream yield live token chunks + final metadata
+        cb_tokens = []
+
+        class _Cb:
+            def on_llm_new_token(self, token):
+                cb_tokens.append(token)
+
+        chunks = list(m_a.stream([HumanMessage("stream sync")], run_manager=_Cb()))
+        assert len(chunks) > 1
+        assert "".join(c.content for c in chunks) == "streamed reply #1"
+        assert "".join(cb_tokens) == "streamed reply #1"
+        assert chunks[-1].response_metadata["_grokLoopKit"]["totalCompactions"] == 0
+
+        async def run_astream():
+            achunks = []
+            async for ch in m_a.astream([HumanMessage("stream async")]):
+                achunks.append(ch)
+            assert len(achunks) > 1
+            assert "".join(c.content for c in achunks) == "streamed reply #2"
+            assert achunks[-1].usage_metadata["total_tokens"] > 0
+
+        asyncio.run(run_astream())
+
+        # 5. Non-streaming invoke must not emit on_llm_new_token; total_tokens falls back to in + out.
+        no_tot_poster = lambda _b, _p, _body, _k, _h=None, _t=None: {
+            "id": "nt", "object": "response", "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+            "usage": {"input_tokens": 40, "output_tokens": 15},
+        }
+        nt_tokens = []
+
+        class _NtCb:
+            def on_llm_new_token(self, token):
+                nt_tokens.append(token)
+
+        nt_model = GrokLoopChatModel(poster=no_tot_poster)
+        nt_res = nt_model.invoke([HumanMessage("hi")], run_manager=_NtCb())
+        assert nt_res.usage_metadata["total_tokens"] == 55
+        assert nt_tokens == []
+    print("OK: LangChain streaming, isolation, fixed-mode pairing, and prefix cache")
+
+
 if __name__ == "__main__":
     for fn in [
         test_import_surface,
@@ -1240,6 +1622,12 @@ if __name__ == "__main__":
         test_async_and_langchain_cliff_aware_parity,
         test_split_preflight_parallel_tool_calls_with_pending_count_1,
         test_invalid_cliff_aware_options,
+        test_reasoning_effort_none_allowed_on_non_47_models,
+        test_http_date_retry_after_and_extra_body_guards,
+        test_transactional_turn_rollback,
+        test_finalize_turn_includes_tools_in_token_estimate,
+        test_sse_crlf_eof_utf8_errors_and_tool_preservation,
+        test_langchain_streaming_isolation_and_prefix_cache,
     ]:
         fn()
     print("\nAll Python acceptance tests passed.")

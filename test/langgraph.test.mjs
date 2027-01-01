@@ -179,3 +179,136 @@ test('GrokLoopChatModel preserves and replays reasoning items via additional_kwa
     assert.ok(sent.some((item) => item.type === 'reasoning' && item.id === reasoning[0].id));
   });
 });
+
+test('bindTools is non-mutating and forwards isolated tool_choice per binding', async () => {
+  await withModel({}, {}, async (model, mock) => {
+    const toolA = {
+      type: 'function',
+      function: { name: 'tool_a', description: 'A', parameters: { type: 'object' } },
+    };
+    const toolB = {
+      type: 'function',
+      function: { name: 'tool_b', description: 'B', parameters: { type: 'object' } },
+    };
+    const mA = model.bindTools([toolA], { tool_choice: 'auto' });
+    const mB = model.bindTools([toolB]);
+
+    await mA.invoke([new HumanMessage('use A')]);
+    assert.deepEqual(mock.requests.at(-1).tools.map((t) => t.name), ['tool_a']);
+    assert.equal(mock.requests.at(-1).body.tool_choice, 'auto');
+
+    await mB.invoke([new HumanMessage('use B')]);
+    assert.deepEqual(mock.requests.at(-1).tools.map((t) => t.name), ['tool_b']);
+    assert.equal(mock.requests.at(-1).body.tool_choice, undefined);
+
+    await model.invoke([new HumanMessage('no tools')]);
+    assert.equal(mock.requests.at(-1).tools, undefined);
+    assert.equal(mock.requests.at(-1).body.tool_choice, undefined);
+  });
+});
+
+test('total_tokens falls back to input_tokens + output_tokens and invoke does not fire handleLLMNewToken', async () => {
+  const newTokens = [];
+  await withModel({ omitTotalTokens: true, inputTokens: 40, outputTokens: 15 }, {}, async (model) => {
+    const res = await model.invoke([new HumanMessage('hi')], {
+      callbacks: [{ handleLLMNewToken: (t) => newTokens.push(t) }],
+    });
+    assert.equal(res.usage_metadata.total_tokens, 55);
+    assert.equal(newTokens.length, 0, 'non-streaming invoke must not emit handleLLMNewToken');
+  });
+});
+
+test('_streamResponseChunks streams tokens live and forwards tool_choice and usage metadata', async () => {
+  const callbackTokens = [];
+  await withModel({ replyText: 'Hello world from real SSE streaming!' }, {}, async (model, mock) => {
+    const bound = model.bindTools(
+      [{ type: 'function', function: { name: 'ping', description: 'Ping', parameters: { type: 'object' } } }],
+      { tool_choice: 'auto' },
+    );
+    const chunks = [];
+    for await (const chunk of await bound.stream([new HumanMessage('stream please')], {
+      callbacks: [{ handleLLMNewToken: (t) => callbackTokens.push(t) }],
+    })) {
+      chunks.push(chunk);
+    }
+    const text = chunks.map((c) => c.content).join('');
+    assert.equal(text, 'Hello world from real SSE streaming!');
+    assert.ok(callbackTokens.length > 1, 'multiple live delta tokens emitted');
+    assert.equal(callbackTokens.join(''), text);
+    assert.equal(mock.requests.at(-1).body.stream, true);
+    assert.equal(mock.requests.at(-1).body.tool_choice, 'auto');
+    assert.deepEqual(mock.requests.at(-1).tools.map((t) => t.name), ['ping']);
+    const metaChunk = chunks.find((c) => c.response_metadata?._grokLoopKit);
+    assert.ok(metaChunk, 'final chunk includes _grokLoopKit metadata');
+    assert.ok(metaChunk.usage_metadata.total_tokens > 0);
+  });
+});
+
+test('fixed mode uses splitPreFlightCompaction so tool call/output pairs stay intact', async () => {
+  await withModel({}, { compactEvery: 1 }, async (model, mock) => {
+    const history = [
+      new HumanMessage('u0'),
+      new AIMessage('a0'),
+      new AIMessage({
+        content: '',
+        tool_calls: [{ id: 'c1', name: 'get_weather', args: { city: 'Tokyo' } }],
+      }),
+      new ToolMessage({ content: '18C sunny', tool_call_id: 'c1' }),
+    ];
+    await model.invoke(history);
+    const sent = mock.requests.filter((r) => r.path === '/responses').at(-1).input;
+    assert.ok(sent.some((i) => i.type === 'function_call' && i.call_id === 'c1'));
+    assert.ok(sent.some((i) => i.type === 'function_call_output' && i.call_id === 'c1'));
+  });
+});
+
+test('prefix-hash compaction cache reuses compacted prefix across turns 9-12 and invalidates on divergence', async () => {
+  await withModel(
+    { compactionArrayOutput: true, tokenEstimateUsage: true },
+    { compactEvery: 8, compactAtTokens: 250 },
+    async (model, mock) => {
+      const msgs = [new HumanMessage('seed ' + 'x'.repeat(1_200))];
+      const first = await model.invoke(msgs); // length 1, cannot split yet
+      msgs.push(first);
+      for (let turn = 2; turn <= 12; turn++) {
+        msgs.push(new HumanMessage(`turn ${turn}`));
+        const res = await model.invoke(msgs);
+        msgs.push(res);
+      }
+      // Without caching, m0 keeps raw input > 250 tokens on every turn (11 compactions).
+      // With caching, turn 2 compacts the seed prefix and turn 8 hits schedule = 2 total,
+      // and turns 9-12 reuse the cached prefix with 0 extra compactions.
+      assert.equal(mock.calls.compact, 2, `expected 2 compactions across 12 turns, got ${mock.calls.compact}`);
+
+      const lastCompactTurnReq = mock.requests.filter((r) => r.path === '/responses').at(-1).input;
+      assert.equal(lastCompactTurnReq[0].type, 'compaction');
+
+      // Diverged history invalidates the cache and sends raw diverged items (not stale compaction).
+      await model.invoke([
+        new HumanMessage('completely different root'),
+        new AIMessage('different reply'),
+        new HumanMessage('hi'),
+      ]);
+      const divergedReq = mock.requests.filter((r) => r.path === '/responses').at(-1).input;
+      assert.equal(divergedReq[0].role, 'user');
+      assert.equal(divergedReq[0].content, 'completely different root');
+    },
+  );
+});
+
+test('GrokLoopChatModel allows reasoningEffort none on non-grok-4.7 models', async () => {
+  const mock = createMockServer();
+  const port = await mock.listen();
+  const model = new GrokLoopChatModel({
+    apiKey: 'test-key',
+    model: 'grok-4.3',
+    reasoningEffort: 'none',
+    grokLoop: { baseUrl: `http://127.0.0.1:${port}/v1` },
+  });
+  try {
+    await model.invoke([new HumanMessage('fast')]);
+    assert.deepEqual(mock.requests.at(-1).body.reasoning, { effort: 'none' });
+  } finally {
+    await mock.close();
+  }
+});
