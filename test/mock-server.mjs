@@ -37,6 +37,7 @@ export function createMockServer(opts = {}) {
   const requests = [];
   // opts.failFirst: fail the first N POSTs with a retryable status (exercises retry).
   let toFail = opts.failFirst ?? 0;
+  let postIndex = 0;
 
   const server = http.createServer((req, res) => {
     if (req.method !== 'POST') {
@@ -49,11 +50,18 @@ export function createMockServer(opts = {}) {
       res.end(JSON.stringify({ error: { message: 'missing or invalid bearer token' } }));
       return;
     }
-    if (toFail > 0) {
-      toFail -= 1;
+    postIndex += 1;
+    const currentPostIndex = postIndex;
+    const shouldFailByList = Array.isArray(opts.failOnPosts) && opts.failOnPosts.includes(currentPostIndex);
+    if (toFail > 0 || shouldFailByList) {
+      if (toFail > 0) toFail -= 1;
       calls.failed += 1;
       const headers = { 'content-type': 'application/json' };
-      if (!opts.failNoRetryAfter) headers['retry-after'] = '0';
+      if (opts.failRetryAfter !== undefined) {
+        if (opts.failRetryAfter !== null) headers['retry-after'] = String(opts.failRetryAfter);
+      } else if (!opts.failNoRetryAfter) {
+        headers['retry-after'] = '0';
+      }
       res.writeHead(opts.failStatus ?? 429, headers);
       res.end(JSON.stringify({ error: { message: 'transient failure (mock)' } }));
       return;
@@ -73,6 +81,12 @@ export function createMockServer(opts = {}) {
 
       // --- POST /v1/responses/compact ---
       if (req.url?.endsWith('/responses/compact')) {
+        if (opts.failCompact) {
+          calls.failed += 1;
+          res.writeHead(opts.failCompactStatus ?? 500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'compact failure (mock)' } }));
+          return;
+        }
         const n = Array.isArray(body.input) ? body.input.length : 0;
         calls.compact += 1;
         requests.push({ path: '/responses/compact', input: body.input, body });
@@ -158,6 +172,11 @@ export function createMockServer(opts = {}) {
         }
 
         const u = usageFor(body.input);
+        const usage = {
+          input_tokens: u.input,
+          output_tokens: u.output,
+          ...(opts.omitTotalTokens ? {} : { total_tokens: u.input + u.output }),
+        };
         const full = {
           id: `resp_mock_${turn}`,
           object: 'response',
@@ -165,29 +184,30 @@ export function createMockServer(opts = {}) {
           created_at: 0,
           model: body.model,
           output,
-          usage: {
-            input_tokens: u.input,
-            output_tokens: u.output,
-            total_tokens: u.input + u.output,
-          },
+          usage,
         };
 
-        // Streaming: emit SSE text deltas then a terminal response.completed event.
+        // Streaming: emit SSE text deltas then a terminal event (or custom mock SSE).
         if (body.stream) {
+          if (typeof opts.customSse === 'function') {
+            opts.customSse(res, { turn, body, output, full });
+            return;
+          }
           res.writeHead(200, {
             'content-type': 'text/event-stream',
             'cache-control': 'no-cache',
             connection: 'keep-alive',
           });
-          const text = output[0]?.content?.[0]?.text ?? '';
+          const eol = opts.sseCrlf ? '\r\n' : '\n';
+          const text = output.find((i) => i.type === 'message')?.content?.[0]?.text ?? '';
           const chunks = text ? text.match(/.{1,12}/gs) ?? [text] : [];
           for (const delta of chunks) {
-            res.write('event: response.output_text.delta\n');
-            res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta })}\n\n`);
+            res.write(`event: response.output_text.delta${eol}`);
+            res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta })}${eol}${eol}`);
           }
-          res.write('event: response.completed\n');
-          res.write(`data: ${JSON.stringify({ type: 'response.completed', response: full })}\n\n`);
-          res.write('data: [DONE]\n\n');
+          res.write(`event: response.completed${eol}`);
+          res.write(`data: ${JSON.stringify({ type: 'response.completed', response: full })}${eol}${eol}`);
+          res.write(`data: [DONE]${eol}${eol}`);
           res.end();
           return;
         }

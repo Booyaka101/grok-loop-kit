@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.4.0 - 2027-01-01
+
+Hardens SSE streaming, caller abort cancellation, transactional turn rollback, and LangChain/LangGraph adapter parity across both TypeScript and Python.
+
+- **AbortSignal & retry correctness (`src/client.ts`, `python/grok_loop_kit/client.py`)**:
+  - Caller-triggered `AbortSignal` cancellations rethrow immediately with zero retries (distinguishing client timeouts from caller aborts), and `sleep()` wakes immediately on abort during backoff.
+  - Threaded `perCall` through `finalizeTurn` to post-turn compaction so post-turn `/responses/compact` calls honor `AbortSignal`.
+  - Added HTTP-date `Retry-After` parsing alongside numeric seconds in both TypeScript and Python.
+  - Protected required `input` and `stream` body fields from being overwritten by `extraBody` / `extra_body`.
+- **Transactional turn rollback & accuracy**:
+  - Snapshotted transcript messages and loop counters before mutating in `sendMessage`, `sendToolOutputs`, and `streamMessage` (and Python equivalents), restoring pre-turn state on any pre-flight, request, SSE stream error, or post-turn failure.
+  - Passed `tools` into `finalizeTurn`'s `estimateInputTokens(this.messages, this.instructions, tools)` in both TypeScript and Python.
+  - Allowed `reasoning_effort='none'` for non-`grok-4.7` models while continuing to reject `'none'` on `grok-4.7` and `grok-4.7-*` variants.
+- **Spec-compliant SSE streaming**:
+  - Added shared `StreamEventAccumulator` (TypeScript + Python) and `iter_sse_events` (Python) with CRLF normalization (safe across split CR/LF chunk boundaries), EOF flush for trailing frames without blank lines, incremental UTF-8 decoding with `errors="replace"`, descriptive errors on `response.failed`, `response.incomplete`, and `error` events instead of fabricating `status: 'completed'`, and preservation of streamed `reasoning` and `function_call` items (including `function_call_arguments.delta`) when `response.completed` is absent.
+  - Passed `stream: True` in the payload delivered to custom Python `stream_poster` callbacks.
+- **LangChain / LangGraph adapter parity & prefix-hash compaction cache (`src/langgraph.ts`, `python/grok_loop_kit/langchain.py`)**:
+  - Made TypeScript `GrokLoopChatModel.bindTools` non-mutating by returning a bound runnable carrying its own `tools` and optional `tool_choice` via `withConfig`, forwarded `tool_choice`, fixed `total_tokens` fallback (`input_tokens + output_tokens`), and removed the spurious non-streaming `handleLLMNewToken` call.
+  - Replaced legacy `'fixed'` mode `input.slice(0, -1)` / `input_items[:-1]` with `splitPreFlightCompaction` / `split_preflight_compaction` so `function_call` / `function_call_output` pairs stay intact.
+  - Added true token-by-token streaming via `_streamResponseChunks` (TypeScript) and `_stream` / `_astream` (Python).
+  - Added bounded SHA-256 canonical prefix-hash compaction caching (`MAX_PREFIX_CACHE_ENTRIES = 8`, stripping pinned ledgers from cache keys) so consecutive turns over budget reuse encrypted compaction items instead of re-compacting the full history from scratch.
+
 ## 1.3.2 - 2026-12-26
 
 - **Dependencies:** updated lockfile dev dependencies `@langchain/core` (`1.5.4 -> 1.5.6`), `@langchain/langgraph` (`1.7.8 -> 1.8.1`), and `@langchain/langgraph-sdk` (`1.17.1 -> 1.18.3`) (`#27`).

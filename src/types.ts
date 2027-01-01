@@ -6,8 +6,8 @@
  * https://docs.x.ai/developers/advanced-api-usage/context-compaction
  */
 
-/** Reasoning effort level supported by Grok 4.7 on the Responses API. */
-export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+/** Reasoning effort level supported on the Responses API (`'none'` is rejected on `grok-4.7`). */
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
 
 /** Compaction cost policy mode. `'fixed'` preserves legacy turn/budget behavior. */
 export type CostPolicy = 'fixed' | 'cliff-aware';

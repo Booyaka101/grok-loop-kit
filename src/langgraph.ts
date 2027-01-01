@@ -1,19 +1,20 @@
+import { createHash } from 'node:crypto';
 import {
   BaseChatModel,
   type BaseChatModelParams,
   type BaseChatModelCallOptions,
   type BindToolsInput,
 } from '@langchain/core/language_models/chat_models';
-import { AIMessage, type BaseMessage, type ToolMessage } from '@langchain/core/messages';
-import type { ChatResult } from '@langchain/core/outputs';
+import { AIMessage, AIMessageChunk, type BaseMessage, type ToolMessage } from '@langchain/core/messages';
+import { ChatGenerationChunk, type ChatResult } from '@langchain/core/outputs';
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
 import { convertToOpenAITool } from '@langchain/core/utils/function_calling';
 import type { Runnable } from '@langchain/core/runnables';
 import type { BaseLanguageModelInput } from '@langchain/core/language_models/base';
-import type { AIMessageChunk } from '@langchain/core/messages';
 
 import {
   GrokLoopClient,
+  StreamEventAccumulator,
   buildCompactedTranscript,
   extractAssistantText,
   resolveReasoningEffort,
@@ -25,6 +26,7 @@ import {
   ensurePinnedLedger,
   estimateInputTokens,
   evaluatePostTurnCompaction,
+  isPinnedLedgerItem,
   resolvePolicyConfig,
   runPreFlightCliffGuard,
   splitPreFlightCompaction,
@@ -35,11 +37,36 @@ import type {
   CostPolicy,
   GrokLoopKitMeta,
   GrokLoopOptions,
+  RawCompletion,
   ReasoningConfig,
   ReasoningEffort,
   ResponsesInputItem,
   Tool,
 } from './types.js';
+
+interface CachedCompactionPrefix {
+  prefixLength: number;
+  prefixHash: string;
+  compactedItems: ResponsesInputItem[];
+}
+
+const MAX_PREFIX_CACHE_ENTRIES = 8;
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(',')}}`;
+}
+
+function hashItems(items: readonly ResponsesInputItem[]): string {
+  return createHash('sha256').update(canonicalJson(items)).digest('hex');
+}
+
+function stripLedger(items: readonly ResponsesInputItem[]): ResponsesInputItem[] {
+  return items.filter((item) => !isPinnedLedgerItem(item));
+}
 
 /** Call options for GrokLoopChatModel (adds `tools` and `reasoning` to the base options). */
 export interface GrokLoopCallOptions extends BaseChatModelCallOptions {
@@ -98,7 +125,7 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
   private readonly onCompactionSkip?: GrokLoopOptions['onCompactionSkip'];
   private readonly recallVerifier?: GrokLoopOptions['recallVerifier'];
   private readonly onRecallWarning?: GrokLoopOptions['onRecallWarning'];
-  private boundTools?: Tool[];
+  private prefixCache: CachedCompactionPrefix[] = [];
 
   constructor(fields: GrokLoopChatModelFields = {}) {
     super(fields);
@@ -135,15 +162,40 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     return 'grok-loop-kit';
   }
 
-  /** Bind tools (LangChain tool objects or JSON schemas) for subsequent calls. */
+  /** Bind tools (LangChain tool objects or JSON schemas) without mutating this instance. */
   override bindTools(
     tools: BindToolsInput[],
     kwargs?: Partial<GrokLoopCallOptions>,
   ): Runnable<BaseLanguageModelInput, AIMessageChunk, GrokLoopCallOptions> {
-    this.boundTools = tools.map((t) => toXaiTool(t));
-    // A RunnableBinding around THIS model — invoking it routes through _generate,
-    // which reads boundTools. (BaseChatModel.withConfig preserves the instance.)
-    return this.withConfig(kwargs ?? {});
+    const formatted = tools.map((t) => toXaiTool(t));
+    // Store tools/options on the returned RunnableBinding config so sibling
+    // bindings stay isolated and per-call options can still override them.
+    return this.withConfig({ ...kwargs, tools: formatted } as Partial<GrokLoopCallOptions>);
+  }
+
+  private lookupPrefixCache(baseInput: readonly ResponsesInputItem[]): CachedCompactionPrefix | null {
+    for (let i = this.prefixCache.length - 1; i >= 0; i--) {
+      const entry = this.prefixCache[i]!;
+      if (baseInput.length >= entry.prefixLength) {
+        const hash = hashItems(baseInput.slice(0, entry.prefixLength));
+        if (hash === entry.prefixHash) return entry;
+      }
+    }
+    return null;
+  }
+
+  private recordPrefixCache(rawPrefix: readonly ResponsesInputItem[], compactedItems: readonly ResponsesInputItem[]): void {
+    if (!rawPrefix.length || !compactedItems.length) return;
+    const prefixHash = hashItems(rawPrefix);
+    this.prefixCache = this.prefixCache.filter((e) => e.prefixHash !== prefixHash);
+    this.prefixCache.push({
+      prefixLength: rawPrefix.length,
+      prefixHash,
+      compactedItems: compactedItems.slice(),
+    });
+    if (this.prefixCache.length > MAX_PREFIX_CACHE_ENTRIES) {
+      this.prefixCache.splice(0, this.prefixCache.length - MAX_PREFIX_CACHE_ENTRIES);
+    }
   }
 
   private async runCompaction(
@@ -152,9 +204,11 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     reason: CompactionReason,
     signal?: AbortSignal,
     projectedInputTokens?: number,
-  ): Promise<{ messages: ResponsesInputItem[]; accumulatedTokens: number }> {
+    cacheRawPrefix?: readonly ResponsesInputItem[],
+  ): Promise<{ messages: ResponsesInputItem[]; accumulatedTokens: number; compactedItems: ResponsesInputItem[] }> {
     const compaction = await this.engine.compactInput(toCompact, { signal });
     const nextCompactions = this.totalCompactions + 1;
+    const compactedItems = buildCompactedTranscript(compaction);
     const outcome = applyCompactionOutcome({
       compaction,
       toCompact,
@@ -164,13 +218,16 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
       policy: this.policy,
       atTurn: this.genCount,
       totalCompactions: nextCompactions,
-      buildTranscript: buildCompactedTranscript,
+      buildTranscript: () => compactedItems,
     });
 
     this.estimatedTokensSaved += outcome.tokensSaved;
     this.observedCompactionRatio = outcome.observedCompactionRatio;
     this.totalCompactions = nextCompactions;
     this.turnsSinceCompact = 0;
+    if (cacheRawPrefix?.length) {
+      this.recordPrefixCache(cacheRawPrefix, compactedItems);
+    }
     if (outcome.recallWarning) this.onRecallWarning?.(outcome.recallWarning);
 
     this.onCompact?.({
@@ -185,22 +242,58 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
     const accumulatedTokens = tail.length
       ? outcome.compactedRecordTokens + estimateInputTokens(tail)
       : outcome.compactedRecordTokens;
-    return { messages: outcome.messages, accumulatedTokens };
+    return { messages: outcome.messages, accumulatedTokens, compactedItems };
   }
 
-  override async _generate(
+  private async prepareCall(
     messages: BaseMessage[],
     options: this['ParsedCallOptions'],
-    runManager?: CallbackManagerForLLMRun,
-  ): Promise<ChatResult> {
-    resolveReasoningEffort(options?.reasoning, options?.reasoningEffort);
+  ): Promise<{
+    input: ResponsesInputItem[];
+    tools?: Tool[];
+    extraBody?: Record<string, unknown>;
+    compactedThisTurn: boolean;
+  }> {
+    resolveReasoningEffort(options?.reasoning, options?.reasoningEffort, this.engine.model);
     this.genCount += 1;
     this.turnsSinceCompact += 1;
-    const tools = options?.tools?.map(maybeXai) ?? this.boundTools;
-    let input = messages.flatMap(messageToInput);
-    if (this.policy.pinnedInvariants.length > 0) {
-      input = ensurePinnedLedger(input, this.policy.pinnedInvariants);
-    }
+    const tools = options?.tools?.map(maybeXai);
+    const hasInvariants = this.policy.pinnedInvariants.length > 0;
+    const rawItems = messages.flatMap(messageToInput);
+    const rawBase = hasInvariants ? stripLedger(rawItems) : rawItems;
+
+    let activeCache = this.lookupPrefixCache(rawBase);
+    let effectiveBase = activeCache
+      ? [...activeCache.compactedItems, ...rawBase.slice(activeCache.prefixLength)]
+      : rawBase;
+    let input = hasInvariants ? ensurePinnedLedger(effectiveBase, this.policy.pinnedInvariants) : effectiveBase;
+
+    const mapHeadToRawPrefix = (toCompact: readonly ResponsesInputItem[]): ResponsesInputItem[] | undefined => {
+      const compactBase = hasInvariants ? stripLedger(toCompact) : toCompact;
+      if (!activeCache) return compactBase.length ? [...compactBase] : undefined;
+      if (compactBase.length < activeCache.compactedItems.length) return undefined;
+      const newCount = compactBase.length - activeCache.compactedItems.length;
+      const end = activeCache.prefixLength + newCount;
+      return end <= rawBase.length ? rawBase.slice(0, end) : undefined;
+    };
+
+    const runCachedCompaction = async (
+      toCompact: ResponsesInputItem[],
+      tail: ResponsesInputItem[],
+      reason: CompactionReason,
+      projectedInputTokens?: number,
+    ) => {
+      const rawPrefix = mapHeadToRawPrefix(toCompact);
+      const res = await this.runCompaction(toCompact, tail, reason, options?.signal, projectedInputTokens, rawPrefix);
+      if (rawPrefix?.length) {
+        activeCache = {
+          prefixLength: rawPrefix.length,
+          prefixHash: hashItems(rawPrefix),
+          compactedItems: res.compactedItems,
+        };
+      }
+      return res;
+    };
 
     let compactedThisTurn = false;
     if (this.policy.costPolicy === 'cliff-aware') {
@@ -213,7 +306,7 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
         instructions: this.instructions,
         tools,
         compactSegment: (toCompact, tail, projectedInputTokens) =>
-          this.runCompaction(toCompact, tail, 'cliff-preflight', options?.signal, projectedInputTokens),
+          runCachedCompaction(toCompact, tail, 'cliff-preflight', projectedInputTokens),
       });
       if (pre.compacted) {
         compactedThisTurn = true;
@@ -232,9 +325,7 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
           const { head, tail } = splitPreFlightCompaction(input, 1);
           if (head.length > 0) {
             compactedThisTurn = true;
-            input = (
-              await this.runCompaction(head, tail, decision.reason ?? 'schedule', options?.signal)
-            ).messages;
+            input = (await runCachedCompaction(head, tail, decision.reason ?? 'schedule')).messages;
           }
         } else if (decision.action === 'skip' && decision.skipReason) {
           this.skippedCompactions += 1;
@@ -249,30 +340,43 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
         }
       }
     } else {
-      // Legacy 'fixed' policy: compact incoming history on schedule or over token budget.
+      // Legacy 'fixed' policy: compact incoming history on schedule or over token budget,
+      // keeping function_call / function_call_output batches intact.
       const overBudget = estimateInputTokens(input) > this.compactAtTokens;
       const onSchedule = this.genCount % this.compactEvery === 0;
       if (input.length > 1 && (onSchedule || overBudget)) {
-        compactedThisTurn = true;
-        input = (
-          await this.runCompaction(
-            input.slice(0, -1),
-            input.slice(-1),
-            overBudget && !onSchedule ? 'budget' : 'schedule',
-            options?.signal,
-          )
-        ).messages;
+        const { head, tail } = splitPreFlightCompaction(input, 1);
+        if (head.length > 0) {
+          compactedThisTurn = true;
+          input = (
+            await runCachedCompaction(head, tail, overBudget && !onSchedule ? 'budget' : 'schedule')
+          ).messages;
+        }
       }
     }
 
-    const completion = await this.engine.createResponse(input, {
-      tools,
-      signal: options?.signal,
-      reasoning: options?.reasoning,
-      reasoningEffort: options?.reasoningEffort,
-      extraBody: options?.extraBody,
-    });
+    const extraBody: Record<string, unknown> = { ...(options?.extraBody ?? {}) };
+    if (options?.tool_choice !== undefined) {
+      extraBody.tool_choice = options.tool_choice;
+    }
 
+    return {
+      input,
+      tools,
+      extraBody: Object.keys(extraBody).length ? extraBody : undefined,
+      compactedThisTurn,
+    };
+  }
+
+  private finalizeCompletion(completion: RawCompletion, compactedThisTurn: boolean): {
+    text: string;
+    toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; type: 'tool_call' }>;
+    reasoningItems: NonNullable<RawCompletion['output']>;
+    meta: GrokLoopKitMeta;
+    inTok: number;
+    outTok: number;
+    totalTok: number;
+  } {
     const text = extractAssistantText(completion);
     if (compactedThisTurn && this.policy.pinnedInvariants.length > 0) {
       const warning = checkPostCompactionReplyRecall({
@@ -295,37 +399,101 @@ export class GrokLoopChatModel extends BaseChatModel<GrokLoopCallOptions> {
       type: 'tool_call' as const,
     }));
 
-    this.lastMeta = {
+    const meta: GrokLoopKitMeta = {
       turnsSinceCompact: this.turnsSinceCompact,
       estimatedTokensSaved: this.estimatedTokensSaved,
       totalCompactions: this.totalCompactions,
     };
+    this.lastMeta = meta;
+
+    const inTok = completion.usage?.input_tokens ?? 0;
+    const outTok = completion.usage?.output_tokens ?? 0;
+    const totalTok = completion.usage?.total_tokens ?? inTok + outTok;
+
+    return { text, toolCalls, reasoningItems, meta, inTok, outTok, totalTok };
+  }
+
+  override async _generate(
+    messages: BaseMessage[],
+    options: this['ParsedCallOptions'],
+    _runManager?: CallbackManagerForLLMRun,
+  ): Promise<ChatResult> {
+    const { input, tools, extraBody, compactedThisTurn } = await this.prepareCall(messages, options);
+    const completion = await this.engine.createResponse(input, {
+      tools,
+      signal: options?.signal,
+      reasoning: options?.reasoning,
+      reasoningEffort: options?.reasoningEffort,
+      extraBody,
+    });
+    const out = this.finalizeCompletion(completion, compactedThisTurn);
 
     const message = new AIMessage({
-      content: text,
-      tool_calls: toolCalls,
-      ...(reasoningItems.length ? { additional_kwargs: { _grokReasoning: reasoningItems } } : {}),
-      response_metadata: { _grokLoopKit: this.lastMeta, usage: completion.usage },
+      content: out.text,
+      tool_calls: out.toolCalls,
+      ...(out.reasoningItems.length ? { additional_kwargs: { _grokReasoning: out.reasoningItems } } : {}),
+      response_metadata: { _grokLoopKit: out.meta, usage: completion.usage },
       usage_metadata: {
-        input_tokens: completion.usage?.input_tokens ?? 0,
-        output_tokens: completion.usage?.output_tokens ?? 0,
-        total_tokens: completion.usage?.total_tokens ?? 0,
+        input_tokens: out.inTok,
+        output_tokens: out.outTok,
+        total_tokens: out.totalTok,
       },
     });
 
-    await runManager?.handleLLMNewToken(text);
-
     return {
-      generations: [{ text, message }],
+      generations: [{ text: out.text, message }],
       llmOutput: {
         tokenUsage: {
           promptTokens: completion.usage?.input_tokens,
           completionTokens: completion.usage?.output_tokens,
-          totalTokens: completion.usage?.total_tokens,
+          totalTokens: completion.usage?.total_tokens ?? out.totalTok,
         },
-        _grokLoopKit: this.lastMeta,
+        _grokLoopKit: out.meta,
       },
     };
+  }
+
+  override async *_streamResponseChunks(
+    messages: BaseMessage[],
+    options: this['ParsedCallOptions'],
+    runManager?: CallbackManagerForLLMRun,
+  ): AsyncGenerator<ChatGenerationChunk> {
+    const { input, tools, extraBody, compactedThisTurn } = await this.prepareCall(messages, options);
+    const acc = new StreamEventAccumulator(this.engine.model);
+
+    for await (const ev of this.engine.streamEvents(input, {
+      tools,
+      signal: options?.signal,
+      reasoning: options?.reasoning,
+      reasoningEffort: options?.reasoningEffort,
+      extraBody,
+    })) {
+      const delta = acc.handle(ev);
+      if (delta !== null) {
+        yield new ChatGenerationChunk({
+          text: delta,
+          message: new AIMessageChunk({ content: delta }),
+        });
+        await runManager?.handleLLMNewToken(delta);
+      }
+    }
+
+    const completion = acc.toCompletion();
+    const out = this.finalizeCompletion(completion, compactedThisTurn);
+    yield new ChatGenerationChunk({
+      text: '',
+      message: new AIMessageChunk({
+        content: '',
+        tool_calls: out.toolCalls,
+        ...(out.reasoningItems.length ? { additional_kwargs: { _grokReasoning: out.reasoningItems } } : {}),
+        response_metadata: { _grokLoopKit: out.meta, usage: completion.usage },
+        usage_metadata: {
+          input_tokens: out.inTok,
+          output_tokens: out.outTok,
+          total_tokens: out.totalTok,
+        },
+      }),
+    });
   }
 }
 
